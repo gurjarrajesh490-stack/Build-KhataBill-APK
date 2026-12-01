@@ -191,7 +191,11 @@ object BackupRestoreManager {
         val parsedInvoices = buildList {
             for (i in 0 until invoicesArr.length()) {
                 invoicesArr.optJSONObject(i)?.let { obj ->
-                    val inv = decodeInvoice(obj)
+                    val inv = decodeInvoice(
+                        obj = obj,
+                        sellerState = parsedProfile?.state.orEmpty(),
+                        parties = parsedParties,
+                    )
                     if (inv.invoiceNumber.isNotBlank() && inv.buyerName.isNotBlank()) {
                         add(inv)
                     }
@@ -383,7 +387,25 @@ object BackupRestoreManager {
         put("notes", inv.notes)
     }
 
-    private fun decodeInvoice(obj: JSONObject): Invoice {
+    private fun readDecimal(obj: JSONObject, vararg keys: String, default: Double = 0.0): Double {
+        for (key in keys) {
+            if (!obj.has(key) || obj.isNull(key)) continue
+            val raw = obj.opt(key)
+            val parsed = when (raw) {
+                is Number -> raw.toDouble()
+                is String -> IndianGstCalculator.parseDecimalNumber(raw)
+                else -> Double.NaN
+            }
+            if (parsed.isFinite()) return parsed
+        }
+        return default
+    }
+
+    private fun decodeInvoice(
+        obj: JSONObject,
+        sellerState: String = "",
+        parties: List<Party> = emptyList(),
+    ): Invoice {
         val itemsArr = obj.optJSONArray("items") ?: JSONArray()
         val lineItems = buildList {
             for (i in 0 until itemsArr.length()) {
@@ -391,15 +413,17 @@ object BackupRestoreManager {
                     add(
                         InvoiceLineItem(
                             inventoryItemId = line.optString("inventoryItemId", ""),
-                            description = line.optString("description", "").trim(),
-                            hsnSac = line.optString("hsnSac", "").trim(),
-                            quantity = line.optDouble("quantity", 0.0).takeIf { it.isFinite() } ?: 0.0,
-                            rate = line.optDouble("rate", 0.0).takeIf { it.isFinite() } ?: 0.0,
-                            unit = line.optString("unit", "PCS").ifBlank { "PCS" },
-                            gstRate = line.optDouble("gstRate", 0.0).takeIf { it.isFinite() } ?: 0.0,
-                            taxableAmount = line.optDouble("taxableAmount", 0.0).takeIf { it.isFinite() } ?: 0.0,
-                            taxAmount = line.optDouble("taxAmount", 0.0).takeIf { it.isFinite() } ?: 0.0,
-                            lineTotal = line.optDouble("lineTotal", 0.0).takeIf { it.isFinite() } ?: 0.0,
+                            description = line.optString("description", "").trim()
+                                .ifBlank { line.optString("name", "").trim() },
+                            hsnSac = line.optString("hsnSac", "").trim()
+                                .ifBlank { line.optString("hsn", "").trim() },
+                            quantity = readDecimal(line, "quantity", "weight", "qty", "weightTons", "netWeight", default = 0.0),
+                            rate = readDecimal(line, "rate", "price", "unitRate", default = 0.0),
+                            unit = line.optString("unit", "TON").ifBlank { "TON" },
+                            gstRate = readDecimal(line, "gstRate", "gst", "taxRate", default = 0.0),
+                            taxableAmount = readDecimal(line, "taxableAmount", "taxable", default = 0.0),
+                            taxAmount = readDecimal(line, "taxAmount", "tax", default = 0.0),
+                            lineTotal = readDecimal(line, "lineTotal", "total", default = 0.0),
                         ),
                     )
                 }
@@ -432,24 +456,24 @@ object BackupRestoreManager {
             dispatchedThrough = obj.optString("dispatchedThrough", "").trim(),
             destination = obj.optString("destination", "").trim(),
             termsOfDelivery = obj.optString("termsOfDelivery", "").trim(),
-            taxType = TaxType.fromRaw(obj.optString("taxType", TaxType.IGST.name)).name,
+            taxType = obj.optString("taxType", "").trim(),
             items = lineItems,
-            totalQty = obj.optDouble("totalQty", 0.0).takeIf { it.isFinite() } ?: 0.0,
-            taxableValue = obj.optDouble("taxableValue", 0.0).takeIf { it.isFinite() } ?: 0.0,
-            igstAmount = obj.optDouble("igstAmount", 0.0).takeIf { it.isFinite() } ?: 0.0,
-            cgstAmount = obj.optDouble("cgstAmount", 0.0).takeIf { it.isFinite() } ?: 0.0,
-            sgstAmount = obj.optDouble("sgstAmount", 0.0).takeIf { it.isFinite() } ?: 0.0,
-            totalTax = obj.optDouble("totalTax", 0.0).takeIf { it.isFinite() } ?: 0.0,
-            roundOff = obj.optDouble("roundOff", 0.0).takeIf { it.isFinite() } ?: 0.0,
-            grandTotal = obj.optDouble("grandTotal", 0.0).takeIf { it.isFinite() } ?: 0.0,
+            totalQty = readDecimal(obj, "totalQty", default = 0.0),
+            taxableValue = readDecimal(obj, "taxableValue", default = 0.0),
+            igstAmount = readDecimal(obj, "igstAmount", default = 0.0),
+            cgstAmount = readDecimal(obj, "cgstAmount", default = 0.0),
+            sgstAmount = readDecimal(obj, "sgstAmount", default = 0.0),
+            totalTax = readDecimal(obj, "totalTax", default = 0.0),
+            roundOff = readDecimal(obj, "roundOff", default = 0.0),
+            grandTotal = readDecimal(obj, "grandTotal", default = 0.0),
             amountInWords = obj.optString("amountInWords", "").trim(),
             stockUpdated = obj.optBoolean("stockUpdated", false),
             notes = obj.optString("notes", "").trim(),
         )
-        return if (raw.items.isNotEmpty() && raw.grandTotal <= 0.0) {
-            IndianGstCalculator.recalculateInvoice(raw, enableRoundOff = true)
-        } else {
-            raw
-        }
+        return IndianGstCalculator.normalizeInvoice(
+            invoice = raw,
+            sellerState = sellerState,
+            parties = parties,
+        )
     }
 }

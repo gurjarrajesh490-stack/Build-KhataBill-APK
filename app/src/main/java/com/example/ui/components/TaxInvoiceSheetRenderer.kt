@@ -59,12 +59,15 @@ fun TaxInvoiceSheet(
     signatureBitmap: ImageBitmap?,
     modifier: Modifier = Modifier,
 ) {
-    val hsnSummaries = remember(invoice) { IndianGstCalculator.buildHsnSummaries(invoice) }
-    val taxType = TaxType.fromRaw(invoice.taxType)
+    val normalized = remember(invoice, profile.state) {
+        IndianGstCalculator.normalizeInvoice(invoice, sellerState = profile.state)
+    }
+    val hsnSummaries = remember(normalized) { IndianGstCalculator.buildHsnSummaries(normalized) }
+    val taxType = TaxType.fromRaw(normalized.taxType)
 
     when (template) {
         InvoiceTemplate.CLASSIC_GST -> ClassicGstInvoiceSheet(
-            invoice = invoice,
+            invoice = normalized,
             profile = profile,
             hsnSummaries = hsnSummaries,
             taxType = taxType,
@@ -73,7 +76,7 @@ fun TaxInvoiceSheet(
             modifier = modifier,
         )
         InvoiceTemplate.SIMPLE -> StyledInvoiceSheet(
-            invoice = invoice,
+            invoice = normalized,
             profile = profile,
             template = template,
             hsnSummaries = hsnSummaries,
@@ -83,7 +86,7 @@ fun TaxInvoiceSheet(
             modifier = modifier,
         )
         InvoiceTemplate.PROFESSIONAL -> StyledInvoiceSheet(
-            invoice = invoice,
+            invoice = normalized,
             profile = profile,
             template = template,
             hsnSummaries = hsnSummaries,
@@ -93,7 +96,7 @@ fun TaxInvoiceSheet(
             modifier = modifier,
         )
         InvoiceTemplate.MODERN -> StyledInvoiceSheet(
-            invoice = invoice,
+            invoice = normalized,
             profile = profile,
             template = template,
             hsnSummaries = hsnSummaries,
@@ -239,12 +242,17 @@ private fun ClassicGstInvoiceSheet(
                 HorizontalDivider(color = borderColor, thickness = 1.dp)
 
                 // 2. BUYER (BILL TO) + CONSIGNEE (SHIP TO) | DISPATCH DETAILS
+                val sellerStateLabel = IndianGstCalculator.formatStateWithCode(profile.state, profile.gstin)
+                val buyerStateLabel = IndianGstCalculator.formatStateWithCode(invoice.buyerState, invoice.buyerGstin)
+                val shipName = IndianGstCalculator.resolveShippingName(invoice)
+                val shipAddr = IndianGstCalculator.resolveShippingAddress(invoice)
+                val shipStateLabel = IndianGstCalculator.resolvePlaceOfSupply(invoice, profile.state)
                 Row(modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
                     Column(
                         modifier = Modifier.weight(1.25f).padding(8.dp),
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
-                        Text("Buyer (Bill To)", fontSize = 8.sp, color = inkColor)
+                        Text("Buyer (Bill To)", fontSize = 8.sp, fontWeight = FontWeight.SemiBold, color = inkColor)
                         Text(invoice.buyerName, fontSize = 10.sp, fontWeight = FontWeight.Bold, color = inkColor)
                         if (invoice.buyerAddress.isNotBlank()) {
                             Text(invoice.buyerAddress, fontSize = 8.5.sp, lineHeight = 11.sp, color = inkColor)
@@ -253,26 +261,27 @@ private fun ClassicGstInvoiceSheet(
                             Text(invoice.buyerCityPin, fontSize = 8.5.sp, color = inkColor)
                         }
                         if (invoice.buyerGstin.isNotBlank()) {
-                            Text(invoice.buyerGstin, fontSize = 8.5.sp, style = MonoCodeStyle, color = inkColor)
+                            Text("GSTIN: ${invoice.buyerGstin}", fontSize = 8.5.sp, style = MonoCodeStyle, color = inkColor)
                         }
-                        if (invoice.buyerState.isNotBlank()) {
-                            Text(invoice.buyerState.uppercase(), fontSize = 8.5.sp, color = inkColor)
+                        if (buyerStateLabel.isNotBlank()) {
+                            Text("State: $buyerStateLabel", fontSize = 8.5.sp, color = inkColor)
                         }
                         if (invoice.buyerMobile.isNotBlank()) {
-                            Text(invoice.buyerMobile, fontSize = 8.5.sp, color = inkColor)
+                            Text("Mobile: ${invoice.buyerMobile}", fontSize = 8.5.sp, color = inkColor)
                         }
                         Spacer(Modifier.height(4.dp))
-                        Text("Consignee (Ship To)", fontSize = 8.sp, color = inkColor)
+                        Text("Shipped To / Consignee", fontSize = 8.sp, fontWeight = FontWeight.SemiBold, color = inkColor)
                         Text(
-                            text = invoice.consigneeName.ifBlank { invoice.buyerName },
+                            text = shipName,
                             fontSize = 9.5.sp,
                             fontWeight = FontWeight.Bold,
                             color = inkColor,
                         )
-                        val shipLoc = listOf(invoice.consigneeAddress, invoice.consigneeState)
-                            .filter { it.isNotBlank() }.joinToString(", ")
-                        if (shipLoc.isNotBlank()) {
-                            Text(shipLoc, fontSize = 8.5.sp, color = inkColor)
+                        if (shipAddr.isNotBlank()) {
+                            Text(shipAddr, fontSize = 8.5.sp, lineHeight = 11.sp, color = inkColor)
+                        }
+                        if (shipStateLabel.isNotBlank()) {
+                            Text("Place of Supply: $shipStateLabel", fontSize = 8.5.sp, fontWeight = FontWeight.Medium, color = inkColor)
                         }
                     }
 
@@ -282,6 +291,12 @@ private fun ClassicGstInvoiceSheet(
                         modifier = Modifier.weight(1f).padding(8.dp),
                         verticalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
+                        if (sellerStateLabel.isNotBlank()) {
+                            SheetMetaPair("Seller State / Code", sellerStateLabel, inkColor)
+                        }
+                        if (shipStateLabel.isNotBlank()) {
+                            SheetMetaPair("Place of Supply", shipStateLabel, inkColor)
+                        }
                         Row(Modifier.fillMaxWidth()) {
                             SheetMetaPair("Buyer's Order No.", invoice.buyerOrderNo, inkColor, Modifier.weight(1f))
                             SheetMetaPair("Date", invoice.buyerOrderDate, inkColor, Modifier.weight(1f))
@@ -700,6 +715,10 @@ private fun StyledInvoiceSheet(
             ) {
                 // Buyer + Ship To / Dispatch Cards
                 val cardShape = if (template == InvoiceTemplate.MODERN) RoundedCornerShape(10.dp) else RoundedCornerShape(4.dp)
+                val styledBuyerState = IndianGstCalculator.formatStateWithCode(invoice.buyerState, invoice.buyerGstin)
+                val styledShipName = IndianGstCalculator.resolveShippingName(invoice)
+                val styledShipAddr = IndianGstCalculator.resolveShippingAddress(invoice)
+                val styledPlaceOfSupply = IndianGstCalculator.resolvePlaceOfSupply(invoice, profile.state)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -719,7 +738,7 @@ private fun StyledInvoiceSheet(
                             if (invoice.buyerAddress.isNotBlank()) {
                                 Text(invoice.buyerAddress, fontSize = 8.sp, lineHeight = 10.sp, color = mutedColor)
                             }
-                            val loc = listOf(invoice.buyerCityPin, invoice.buyerState).filter { it.isNotBlank() }.joinToString(", ")
+                            val loc = listOf(invoice.buyerCityPin, styledBuyerState).filter { it.isNotBlank() }.joinToString(", ")
                             if (loc.isNotBlank()) {
                                 Text(loc, fontSize = 8.sp, color = mutedColor)
                             }
@@ -742,11 +761,13 @@ private fun StyledInvoiceSheet(
                             modifier = Modifier.padding(if (template == InvoiceTemplate.SIMPLE) 2.dp else 8.dp),
                             verticalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
-                            Text("SHIP TO & DISPATCH", fontSize = 7.5.sp, fontWeight = FontWeight.Bold, color = primaryColor)
-                            Text(invoice.consigneeName.ifBlank { invoice.buyerName }, fontSize = 9.sp, fontWeight = FontWeight.SemiBold, color = inkColor)
-                            val shipLoc = listOf(invoice.consigneeAddress, invoice.consigneeState).filter { it.isNotBlank() }.joinToString(", ")
-                            if (shipLoc.isNotBlank()) {
-                                Text(shipLoc, fontSize = 8.sp, color = mutedColor)
+                            Text("SHIPPED TO / CONSIGNEE", fontSize = 7.5.sp, fontWeight = FontWeight.Bold, color = primaryColor)
+                            Text(styledShipName, fontSize = 9.sp, fontWeight = FontWeight.SemiBold, color = inkColor)
+                            if (styledShipAddr.isNotBlank()) {
+                                Text(styledShipAddr, fontSize = 8.sp, lineHeight = 10.sp, color = mutedColor)
+                            }
+                            if (styledPlaceOfSupply.isNotBlank()) {
+                                Text("Place of Supply: $styledPlaceOfSupply", fontSize = 7.8.sp, fontWeight = FontWeight.Medium, color = inkColor)
                             }
                             if (invoice.ewayBillNumber.isNotBlank()) {
                                 Text("E-Way: ${invoice.ewayBillNumber}", fontSize = 7.8.sp, color = mutedColor)

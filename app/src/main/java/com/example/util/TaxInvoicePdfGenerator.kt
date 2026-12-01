@@ -10,14 +10,17 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.pdf.PdfDocument
+import android.net.Uri
 import android.util.Base64
 import androidx.core.content.FileProvider
 import com.example.model.BusinessProfile
 import com.example.model.Invoice
 import com.example.model.InvoiceTemplate
+import com.example.model.PaymentStatus
 import com.example.model.TaxType
 import java.io.File
 import java.io.FileOutputStream
+import java.util.Locale
 
 /**
  * Generates A4 GST Tax Invoice PDFs styled according to the user's selected [InvoiceTemplate]:
@@ -38,18 +41,19 @@ object TaxInvoicePdfGenerator {
         profile: BusinessProfile,
         template: InvoiceTemplate = InvoiceTemplate.fromRaw(profile.invoiceTemplate),
     ): Result<File> = runCatching {
+        val normalized = IndianGstCalculator.normalizeInvoice(invoice, sellerState = profile.state)
         val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
-        val safeInvNo = invoice.invoiceNumber.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "bill" }
+        val safeInvNo = normalized.invoiceNumber.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "bill" }
         val pdfFile = File(exportDir, "Tax_Invoice_$safeInvNo.pdf")
 
         val doc = PdfDocument()
         val pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, 1).create()
         val page = doc.startPage(pageInfo)
         when (template) {
-            InvoiceTemplate.CLASSIC_GST -> drawClassicGstInvoice(page.canvas, invoice, profile)
-            InvoiceTemplate.SIMPLE -> drawStyledInvoice(page.canvas, invoice, profile, template)
-            InvoiceTemplate.PROFESSIONAL -> drawStyledInvoice(page.canvas, invoice, profile, template)
-            InvoiceTemplate.MODERN -> drawStyledInvoice(page.canvas, invoice, profile, template)
+            InvoiceTemplate.CLASSIC_GST -> drawClassicGstInvoice(page.canvas, normalized, profile)
+            InvoiceTemplate.SIMPLE -> drawStyledInvoice(page.canvas, normalized, profile, template)
+            InvoiceTemplate.PROFESSIONAL -> drawStyledInvoice(page.canvas, normalized, profile, template)
+            InvoiceTemplate.MODERN -> drawStyledInvoice(page.canvas, normalized, profile, template)
         }
         doc.finishPage(page)
 
@@ -58,8 +62,307 @@ object TaxInvoicePdfGenerator {
         }
         doc.close()
 
-        shareFile(context, pdfFile, "application/pdf", "Share Tax Invoice #${invoice.invoiceNumber}")
+        shareFile(context, pdfFile, "application/pdf", "Share Tax Invoice #${normalized.invoiceNumber}")
         pdfFile
+    }
+
+    fun defaultBulkPdfFileName(partyLabel: String, billCount: Int): String {
+        val safeParty = partyLabel
+            .replace(Regex("[^a-zA-Z0-9]+"), "_")
+            .trim('_')
+            .take(28)
+            .ifBlank { "All_Parties" }
+        val dateStamp = java.text.SimpleDateFormat("yyyy-MM-dd", Locale.US).format(java.util.Date())
+        return "${safeParty}_Invoices_${dateStamp}.pdf"
+    }
+
+    fun generateAndShareBulkPdf(
+        context: Context,
+        invoices: List<Invoice>,
+        profile: BusinessProfile,
+        partyLabel: String = "All Parties",
+        dateRangeLabel: String = "",
+        template: InvoiceTemplate = InvoiceTemplate.fromRaw(profile.invoiceTemplate),
+    ): Result<File> = runCatching {
+        require(invoices.isNotEmpty()) { "Select at least one invoice to export." }
+        val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
+        val fileName = defaultBulkPdfFileName(partyLabel, invoices.size)
+        val pdfFile = File(exportDir, fileName)
+
+        val doc = buildCombinedBulkPdf(
+            invoices = invoices,
+            profile = profile,
+            partyLabel = partyLabel,
+            dateRangeLabel = dateRangeLabel,
+            template = template,
+        )
+        try {
+            FileOutputStream(pdfFile).use { out ->
+                doc.writeTo(out)
+            }
+        } finally {
+            doc.close()
+        }
+
+        val title = if (invoices.size == 1) {
+            "Share Tax Invoice #${invoices.first().invoiceNumber}"
+        } else {
+            "Share ${invoices.size} Bills — $partyLabel"
+        }
+        shareFile(context, pdfFile, "application/pdf", title)
+        pdfFile
+    }
+
+    fun saveBulkPdfToUri(
+        context: Context,
+        uri: Uri,
+        invoices: List<Invoice>,
+        profile: BusinessProfile,
+        partyLabel: String = "All Parties",
+        dateRangeLabel: String = "",
+        template: InvoiceTemplate = InvoiceTemplate.fromRaw(profile.invoiceTemplate),
+    ): Result<Int> = runCatching {
+        require(invoices.isNotEmpty()) { "Select at least one invoice to export." }
+        val doc = buildCombinedBulkPdf(
+            invoices = invoices,
+            profile = profile,
+            partyLabel = partyLabel,
+            dateRangeLabel = dateRangeLabel,
+            template = template,
+        )
+        try {
+            val out = context.contentResolver.openOutputStream(uri)
+                ?: throw IllegalStateException("Could not open selected destination file.")
+            out.use { stream ->
+                doc.writeTo(stream)
+            }
+        } finally {
+            doc.close()
+        }
+        invoices.size
+    }
+
+    private fun buildCombinedBulkPdf(
+        invoices: List<Invoice>,
+        profile: BusinessProfile,
+        partyLabel: String,
+        dateRangeLabel: String,
+        template: InvoiceTemplate,
+    ): PdfDocument {
+        val doc = PdfDocument()
+        var pageNumber = 1
+
+        // For 2+ selected bills, prepend a clean Party-Wise Bill Statement summary page (paginated if > 24 rows)
+        if (invoices.size >= 2) {
+            pageNumber = drawPartyStatementCoverPages(
+                doc = doc,
+                startPageNumber = pageNumber,
+                invoices = invoices,
+                profile = profile,
+                partyLabel = partyLabel,
+                dateRangeLabel = dateRangeLabel,
+            )
+        }
+
+        // Draw every selected invoice on its own crisp A4 page using the active template
+        for (rawInvoice in invoices) {
+            val normalized = IndianGstCalculator.normalizeInvoice(rawInvoice, sellerState = profile.state)
+            val pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber++).create()
+            val page = doc.startPage(pageInfo)
+            when (template) {
+                InvoiceTemplate.CLASSIC_GST -> drawClassicGstInvoice(page.canvas, normalized, profile)
+                InvoiceTemplate.SIMPLE -> drawStyledInvoice(page.canvas, normalized, profile, template)
+                InvoiceTemplate.PROFESSIONAL -> drawStyledInvoice(page.canvas, normalized, profile, template)
+                InvoiceTemplate.MODERN -> drawStyledInvoice(page.canvas, normalized, profile, template)
+            }
+            doc.finishPage(page)
+        }
+
+        return doc
+    }
+
+    private fun drawPartyStatementCoverPages(
+        doc: PdfDocument,
+        startPageNumber: Int,
+        invoices: List<Invoice>,
+        profile: BusinessProfile,
+        partyLabel: String,
+        dateRangeLabel: String,
+    ): Int {
+        val rowsPerPage = 24
+        val chunks = invoices.chunked(rowsPerPage)
+        var pageNum = startPageNumber
+
+        val left = MARGIN
+        val right = PAGE_WIDTH - MARGIN
+        val navyBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#16324F")
+            style = Paint.Style.FILL
+        }
+        val lightStripe = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#F4F7FA")
+            style = Paint.Style.FILL
+        }
+        val totalFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#E8F0FE")
+            style = Paint.Style.FILL
+        }
+        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#CBD5E1")
+            style = Paint.Style.STROKE
+            strokeWidth = 0.8f
+        }
+        val whiteTitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 14f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        val whiteSubPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#D6E4F0")
+            textSize = 8.5f
+        }
+        val headerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 8.2f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        val headerRightPaint = Paint(headerPaint).apply { textAlign = Paint.Align.RIGHT }
+        val boldPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0F172A")
+            textSize = 8.4f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        val boldRightPaint = Paint(boldPaint).apply { textAlign = Paint.Align.RIGHT }
+        val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#1E293B")
+            textSize = 8.0f
+        }
+        val bodyRightPaint = Paint(bodyPaint).apply { textAlign = Paint.Align.RIGHT }
+        val mutedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#64748B")
+            textSize = 7.6f
+        }
+
+        val totalTaxable = invoices.sumOf { it.taxableValue }
+        val totalGst = invoices.sumOf { it.totalTax }
+        val totalGrand = invoices.sumOf { it.grandTotal }
+        val paidTotal = invoices.filter { it.paymentStatus == PaymentStatus.PAID.name }.sumOf { it.grandTotal }
+        val unpaidTotal = (totalGrand - paidTotal).coerceAtLeast(0.0)
+
+        var runningSerial = 1
+        chunks.forEachIndexed { chunkIndex, chunk ->
+            val pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNum++).create()
+            val page = doc.startPage(pageInfo)
+            val canvas = page.canvas
+            canvas.drawColor(Color.WHITE)
+
+            // Top Banner
+            var y = MARGIN
+            val bannerHeight = 68f
+            canvas.drawRect(left, y, right, y + bannerHeight, navyBg)
+            val company = profile.companyName.ifBlank { "KHATABILL" }.uppercase(Locale.US)
+            canvas.drawText(company, left + 12f, y + 22f, whiteTitlePaint)
+            val subtitle = buildString {
+                append("PARTY BILL STATEMENT")
+                if (profile.gstin.isNotBlank()) append("  •  GSTIN: ${profile.gstin}")
+            }
+            canvas.drawText(subtitle, left + 12f, y + 38f, whiteSubPaint)
+            val filterLine = buildString {
+                append("Party: $partyLabel")
+                if (dateRangeLabel.isNotBlank()) append("  •  Period: $dateRangeLabel")
+                append("  •  Total Bills: ${invoices.size}")
+                if (chunks.size > 1) append("  (Summary ${chunkIndex + 1}/${chunks.size})")
+            }
+            canvas.drawText(filterLine, left + 12f, y + 54f, whiteSubPaint)
+
+            y += bannerHeight + 12f
+
+            // Summary KPI Strip on first cover page
+            if (chunkIndex == 0) {
+                val stripHeight = 40f
+                val cardGap = 8f
+                val cardW = (right - left - cardGap * 2) / 3f
+                val kpis = listOf(
+                    Triple("TOTAL AMOUNT", IndianGstCalculator.formatIndianCurrency(totalGrand), "${invoices.size} Selected Bills"),
+                    Triple("TOTAL GST", IndianGstCalculator.formatIndianCurrency(totalGst), "Taxable: ${IndianGstCalculator.formatIndianCurrency(totalTaxable)}"),
+                    Triple("BALANCE DUE", IndianGstCalculator.formatIndianCurrency(unpaidTotal), "Paid: ${IndianGstCalculator.formatIndianCurrency(paidTotal)}"),
+                )
+                kpis.forEachIndexed { idx, (label, value, sub) ->
+                    val cx = left + idx * (cardW + cardGap)
+                    canvas.drawRect(cx, y, cx + cardW, y + stripHeight, lightStripe)
+                    canvas.drawRect(cx, y, cx + cardW, y + stripHeight, borderPaint)
+                    canvas.drawText(label, cx + 8f, y + 12f, mutedPaint)
+                    canvas.drawText(value, cx + 8f, y + 25f, boldPaint)
+                    canvas.drawText(sub, cx + 8f, y + 35f, mutedPaint)
+                }
+                y += stripHeight + 12f
+            }
+
+            // Table Header
+            val colSn = left + 6f
+            val colInv = left + 30f
+            val colDate = left + 106f
+            val colParty = left + 168f
+            val colTaxable = right - 178f
+            val colGst = right - 114f
+            val colTotal = right - 44f
+            val colStatus = right - 6f
+
+            val headerH = 22f
+            canvas.drawRect(left, y, right, y + headerH, navyBg)
+            canvas.drawText("#", colSn, y + 14f, headerPaint)
+            canvas.drawText("Invoice No", colInv, y + 14f, headerPaint)
+            canvas.drawText("Date", colDate, y + 14f, headerPaint)
+            canvas.drawText("Buyer / Party", colParty, y + 14f, headerPaint)
+            canvas.drawText("Taxable", colTaxable, y + 14f, headerRightPaint)
+            canvas.drawText("GST", colGst, y + 14f, headerRightPaint)
+            canvas.drawText("Total", colTotal, y + 14f, headerRightPaint)
+            canvas.drawText("Status", colStatus, y + 14f, headerRightPaint)
+            y += headerH
+
+            // Table Rows
+            val rowH = 22f
+            chunk.forEachIndexed { idx, inv ->
+                if (idx % 2 == 1) {
+                    canvas.drawRect(left, y, right, y + rowH, lightStripe)
+                }
+                canvas.drawRect(left, y, right, y + rowH, borderPaint)
+
+                val invNoText = inv.invoiceNumber.take(14)
+                val partyText = inv.buyerName.take(26)
+                canvas.drawText("${runningSerial++}", colSn, y + 14f, bodyPaint)
+                canvas.drawText(invNoText, colInv, y + 14f, boldPaint)
+                canvas.drawText(inv.invoiceDate.take(10), colDate, y + 14f, bodyPaint)
+                canvas.drawText(partyText, colParty, y + 14f, bodyPaint)
+                canvas.drawText(String.format(Locale.US, "%.2f", inv.taxableValue), colTaxable, y + 14f, bodyRightPaint)
+                canvas.drawText(String.format(Locale.US, "%.2f", inv.totalTax), colGst, y + 14f, bodyRightPaint)
+                canvas.drawText(String.format(Locale.US, "%.2f", inv.grandTotal), colTotal, y + 14f, boldRightPaint)
+                canvas.drawText(inv.paymentStatus.take(7), colStatus, y + 14f, bodyRightPaint)
+                y += rowH
+            }
+
+            // Grand Total Row on last cover page
+            if (chunkIndex == chunks.lastIndex) {
+                val totalH = 25f
+                canvas.drawRect(left, y, right, y + totalH, totalFill)
+                canvas.drawRect(left, y, right, y + totalH, borderPaint)
+                canvas.drawText("GRAND TOTAL (${invoices.size} Bills)", colInv, y + 16f, boldPaint)
+                canvas.drawText(String.format(Locale.US, "%.2f", totalTaxable), colTaxable, y + 16f, boldRightPaint)
+                canvas.drawText(String.format(Locale.US, "%.2f", totalGst), colGst, y + 16f, boldRightPaint)
+                canvas.drawText(String.format(Locale.US, "%.2f", totalGrand), colTotal, y + 16f, boldRightPaint)
+                y += totalH + 10f
+                canvas.drawText(
+                    "Individual Tax Invoices follow on subsequent pages. Generated on ${IndianGstCalculator.todayFormatted()}.",
+                    left,
+                    y + 10f,
+                    mutedPaint,
+                )
+            }
+
+            doc.finishPage(page)
+        }
+
+        return pageNum
     }
 
     fun exportAndShareCsvTemplate(context: Context): Result<File> = runCatching {
@@ -172,7 +475,8 @@ object TaxInvoicePdfGenerator {
             sy += 10f
         }
         if (profile.state.isNotBlank()) {
-            canvas.drawText("State : ${profile.state}", sellerTextCenterX, sy, regularCenterPaint)
+            val sellerStateCode = IndianGstCalculator.formatStateWithCode(profile.state, profile.gstin)
+            canvas.drawText("State : $sellerStateCode", sellerTextCenterX, sy, regularCenterPaint)
             sy += 10f
         }
         if (profile.email.isNotBlank()) {
@@ -208,66 +512,74 @@ object TaxInvoicePdfGenerator {
         y += headerHeight
 
         // --- SECTION 2: BUYER / CONSIGNEE & DISPATCH DETAILS ---
-        val partyHeight = 136f
+        val partyHeight = 148f
         canvas.drawRect(left, y, right, y + partyHeight, borderPaint)
         canvas.drawLine(midX, y, midX, y + partyHeight, borderPaint)
 
-        var py = y + 14f
+        val buyerStateFormatted = IndianGstCalculator.formatStateWithCode(invoice.buyerState, invoice.buyerGstin)
+        val shipName = IndianGstCalculator.resolveShippingName(invoice)
+        val shipAddr = IndianGstCalculator.resolveShippingAddress(invoice)
+        val placeOfSupply = IndianGstCalculator.resolvePlaceOfSupply(invoice, profile.state)
+
+        var py = y + 13f
         canvas.drawText("Buyer (Bill To)", left + 6f, py, smallPaint)
-        py += 12f
-        canvas.drawText(invoice.buyerName, left + 6f, py, boldPaint)
         py += 11f
+        canvas.drawText(invoice.buyerName.take(40), left + 6f, py, boldPaint)
+        py += 10f
         if (invoice.buyerAddress.isNotBlank()) {
             wrapText(invoice.buyerAddress, regularPaint, midX - left - 14f).take(2).forEach {
                 canvas.drawText(it, left + 6f, py, regularPaint)
-                py += 10f
+                py += 9.5f
             }
         }
         if (invoice.buyerCityPin.isNotBlank()) {
             canvas.drawText(invoice.buyerCityPin, left + 6f, py, regularPaint)
-            py += 10f
+            py += 9.5f
         }
         if (invoice.buyerGstin.isNotBlank()) {
-            canvas.drawText(invoice.buyerGstin, left + 6f, py, regularPaint)
-            py += 10f
+            canvas.drawText("GSTIN: ${invoice.buyerGstin}", left + 6f, py, boldPaint)
+            py += 9.5f
         }
-        if (invoice.buyerState.isNotBlank()) {
-            canvas.drawText(invoice.buyerState.uppercase(), left + 6f, py, regularPaint)
-            py += 10f
+        if (buyerStateFormatted.isNotBlank()) {
+            canvas.drawText("State: $buyerStateFormatted", left + 6f, py, regularPaint)
+            py += 9.5f
         }
         if (invoice.buyerMobile.isNotBlank()) {
-            canvas.drawText(invoice.buyerMobile, left + 6f, py, regularPaint)
-            py += 12f
+            canvas.drawText("Mobile: ${invoice.buyerMobile}", left + 6f, py, regularPaint)
+            py += 10.5f
         }
-        canvas.drawText("Consignee (Ship To)", left + 6f, py, smallPaint)
-        py += 11f
-        val consigneeDisplay = invoice.consigneeName.ifBlank { invoice.buyerName }
-        canvas.drawText(consigneeDisplay, left + 6f, py, boldPaint)
-        py += 10f
-        val consigneeLoc = listOf(invoice.consigneeAddress, invoice.consigneeState)
-            .filter { it.isNotBlank() }.joinToString(", ")
-        if (consigneeLoc.isNotBlank()) {
-            canvas.drawText(consigneeLoc, left + 6f, py, regularPaint)
+        canvas.drawText("Shipped To / Consignee", left + 6f, py, smallPaint)
+        py += 10.5f
+        canvas.drawText(shipName.take(40), left + 6f, py, boldPaint)
+        py += 9.5f
+        if (shipAddr.isNotBlank()) {
+            wrapText(shipAddr, regularPaint, midX - left - 14f).take(2).forEach {
+                canvas.drawText(it, left + 6f, py, regularPaint)
+                py += 9.5f
+            }
+        }
+        if (placeOfSupply.isNotBlank() && py <= y + partyHeight - 4f) {
+            canvas.drawText("Place of Supply: $placeOfSupply", left + 6f, py, regularPaint)
         }
 
         val col2X = midX + (right - midX) * 0.50f
-        canvas.drawText("Buyer's Order No.", midX + 6f, y + 18f, smallPaint)
-        canvas.drawText(invoice.buyerOrderNo, midX + 6f, y + 29f, regularPaint)
-        canvas.drawText("Date", col2X, y + 18f, smallPaint)
-        canvas.drawText(invoice.buyerOrderDate, col2X, y + 29f, regularPaint)
+        canvas.drawText("Place of Supply", midX + 6f, y + 16f, smallPaint)
+        canvas.drawText(placeOfSupply.ifBlank { "-" }, midX + 6f, y + 27f, boldPaint)
+        canvas.drawText("Buyer's Order No.", col2X, y + 16f, smallPaint)
+        canvas.drawText(invoice.buyerOrderNo, col2X, y + 27f, regularPaint)
 
         canvas.drawText("Dispatched Document No.", midX + 6f, y + 46f, smallPaint)
         canvas.drawText(invoice.dispatchDocNo, midX + 6f, y + 57f, regularPaint)
         canvas.drawText("Delivery Note Date", col2X, y + 46f, smallPaint)
         canvas.drawText(invoice.deliveryNoteDate, col2X, y + 57f, regularPaint)
 
-        canvas.drawText("Dispatched through", midX + 6f, y + 74f, smallPaint)
-        canvas.drawText(invoice.dispatchedThrough, midX + 6f, y + 85f, regularPaint)
-        canvas.drawText("Destination", col2X, y + 74f, smallPaint)
-        canvas.drawText(invoice.destination, col2X, y + 85f, regularPaint)
+        canvas.drawText("Dispatched through", midX + 6f, y + 76f, smallPaint)
+        canvas.drawText(invoice.dispatchedThrough, midX + 6f, y + 87f, regularPaint)
+        canvas.drawText("Destination", col2X, y + 76f, smallPaint)
+        canvas.drawText(invoice.destination, col2X, y + 87f, regularPaint)
 
-        canvas.drawText("Terms of Delivery", midX + 6f, y + 102f, smallPaint)
-        canvas.drawText(invoice.termsOfDelivery, midX + 6f, y + 114f, regularPaint)
+        canvas.drawText("Terms of Delivery", midX + 6f, y + 106f, smallPaint)
+        canvas.drawText(invoice.termsOfDelivery, midX + 6f, y + 117f, regularPaint)
 
         y += partyHeight
 
@@ -679,6 +991,11 @@ object TaxInvoicePdfGenerator {
             canvas.drawRect(left, partyCardTop, right, partyCardTop + partyCardH, strokePaint)
         }
 
+        val styledBuyerState = IndianGstCalculator.formatStateWithCode(invoice.buyerState, invoice.buyerGstin)
+        val styledShipName = IndianGstCalculator.resolveShippingName(invoice)
+        val styledShipAddr = IndianGstCalculator.resolveShippingAddress(invoice)
+        val styledPlaceOfSupply = IndianGstCalculator.resolvePlaceOfSupply(invoice, profile.state)
+
         var by = partyCardTop + 14f
         canvas.drawText("BILL TO (BUYER)", left + 8f, by, accentLabelPaint)
         by += 13f
@@ -690,9 +1007,9 @@ object TaxInvoicePdfGenerator {
                 by += 10f
             }
         }
-        val buyerLoc = listOf(invoice.buyerCityPin, invoice.buyerState).filter { it.isNotBlank() }.joinToString(", ")
+        val buyerLoc = listOf(invoice.buyerCityPin, styledBuyerState).filter { it.isNotBlank() }.joinToString(", ")
         if (buyerLoc.isNotBlank()) {
-            canvas.drawText(buyerLoc, left + 8f, by, regularPaint)
+            canvas.drawText(buyerLoc.take(46), left + 8f, by, regularPaint)
             by += 10f
         }
         val buyerContact = listOf(
@@ -703,26 +1020,27 @@ object TaxInvoicePdfGenerator {
             canvas.drawText(buyerContact, left + 8f, by, smallPaint)
         }
 
-        // Right column: Consignee & Dispatch Details
+        // Right column: Shipped To / Consignee & Place of Supply
         val rx = left + contentWidth * 0.53f
         var sy = partyCardTop + 14f
-        canvas.drawText("SHIP TO & DISPATCH", rx, sy, accentLabelPaint)
+        canvas.drawText("SHIPPED TO / CONSIGNEE", rx, sy, accentLabelPaint)
         sy += 13f
-        canvas.drawText(invoice.consigneeName.ifBlank { invoice.buyerName }.take(38), rx, sy, boldPaint)
+        canvas.drawText(styledShipName.take(38), rx, sy, boldPaint)
         sy += 11f
-        val shipAddr = listOf(invoice.consigneeAddress, invoice.consigneeState).filter { it.isNotBlank() }.joinToString(", ")
-        if (shipAddr.isNotBlank()) {
-            canvas.drawText(shipAddr.take(44), rx, sy, regularPaint)
-            sy += 11f
+        if (styledShipAddr.isNotBlank()) {
+            wrapText(styledShipAddr, regularPaint, contentWidth * 0.44f).take(2).forEach {
+                canvas.drawText(it, rx, sy, regularPaint)
+                sy += 10f
+            }
         }
         val metaLines = listOfNotNull(
+            styledPlaceOfSupply.takeIf { it.isNotBlank() }?.let { "Place of Supply: $it" },
             invoice.paymentMode.takeIf { it.isNotBlank() }?.let { "Payment Terms: $it" },
             invoice.ewayBillNumber.takeIf { it.isNotBlank() }?.let { "E-Way Bill: $it" },
             invoice.destination.takeIf { it.isNotBlank() }?.let { "Destination: $it" },
-            invoice.dispatchedThrough.takeIf { it.isNotBlank() }?.let { "Dispatched Via: $it" },
         )
         metaLines.take(3).forEach {
-            canvas.drawText(it, rx, sy, smallPaint)
+            canvas.drawText(it.take(44), rx, sy, smallPaint)
             sy += 10f
         }
 

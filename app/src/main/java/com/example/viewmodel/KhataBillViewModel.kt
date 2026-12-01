@@ -20,6 +20,7 @@ import com.example.model.StockMovement
 import com.example.model.UiState
 import com.example.util.BackupRestoreManager
 import com.example.util.BulkBillParser
+import com.example.util.IndianGstCalculator
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -49,7 +50,10 @@ class KhataBillViewModel(
     private val repository: BillingDataStore,
     private val aiBillExtractor: AiBillExtractor,
     private val currentUserId: String,
+    appContext: Context? = null,
 ) : ViewModel() {
+
+    private val prefs = appContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     val profileState: StateFlow<UiState<BusinessProfile?>> =
         repository.observeProfile(currentUserId).toUiState("Failed to load business profile")
@@ -66,6 +70,11 @@ class KhataBillViewModel(
     val stockMovementsState: StateFlow<UiState<List<StockMovement>>> =
         repository.observeStockMovements(currentUserId).toUiState("Failed to load stock ledger")
 
+    private val _aiSmartScanEnabled = MutableStateFlow(
+        prefs?.getBoolean(KEY_AI_SMART_SCAN_ENABLED, true) ?: true,
+    )
+    val aiSmartScanEnabled: StateFlow<Boolean> = _aiSmartScanEnabled.asStateFlow()
+
     private val _bulkState = MutableStateFlow(BulkUploadUiState())
     val bulkState: StateFlow<BulkUploadUiState> = _bulkState.asStateFlow()
 
@@ -74,6 +83,39 @@ class KhataBillViewModel(
 
     private val _snackbarMessage = MutableStateFlow<String?>(null)
     val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
+
+    fun setAiSmartScanEnabled(enabled: Boolean) {
+        _aiSmartScanEnabled.value = enabled
+        prefs?.edit()?.putBoolean(KEY_AI_SMART_SCAN_ENABLED, enabled)?.apply()
+        _snackbarMessage.value = if (enabled) {
+            "AI Smart Scan enabled on New Invoice form"
+        } else {
+            "AI Smart Scan hidden on New Invoice form"
+        }
+    }
+
+    suspend fun scanOrderForAutoFill(
+        context: Context,
+        imageUri: Uri? = null,
+        pastedText: String = "",
+        billType: BillType = BillType.SALE,
+    ): Result<Invoice> {
+        val result = aiBillExtractor.extractSingleOrderForAutoFill(
+            context = context,
+            imageUri = imageUri,
+            pastedText = pastedText,
+            sellerState = currentSellerState(),
+            defaultBillType = billType,
+        )
+        return result.map { extracted ->
+            val currentParties = (partiesState.value as? UiState.Success)?.data ?: emptyList()
+            IndianGstCalculator.normalizeInvoice(
+                invoice = extracted,
+                sellerState = currentSellerState(),
+                parties = currentParties,
+            )
+        }
+    }
 
     fun consumeSnackbar() {
         _snackbarMessage.value = null
@@ -201,6 +243,17 @@ class KhataBillViewModel(
         autoUpdateStock: Boolean = true,
         onSaved: (Invoice) -> Unit = {},
     ) {
+        val currentInvoices = (invoicesState.value as? UiState.Success)?.data ?: emptyList()
+        if (IndianGstCalculator.isDuplicateInvoiceNumber(
+                candidate = invoice.invoiceNumber,
+                existingInvoices = currentInvoices,
+                excludeInvoiceId = invoice.id,
+            )
+        ) {
+            _snackbarMessage.value = "Invoice #${invoice.invoiceNumber.trim()} already exists. Use a unique invoice number."
+            return
+        }
+
         viewModelScope.launch {
             _busy.value = true
             val result = repository.saveInvoiceWithAutoStock(
@@ -641,5 +694,7 @@ class KhataBillViewModel(
     private companion object {
         const val TAG = "KhataBillVM"
         const val STOP_TIMEOUT_MILLIS = 5000L
+        const val PREFS_NAME = "khatabill_settings_prefs"
+        const val KEY_AI_SMART_SCAN_ENABLED = "ai_smart_scan_enabled"
     }
 }

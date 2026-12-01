@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
@@ -22,6 +23,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
@@ -33,7 +35,9 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -55,9 +59,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import com.example.R
 import com.example.model.BillType
 import com.example.model.BusinessProfile
 import com.example.model.InventoryItem
@@ -66,6 +72,7 @@ import com.example.model.InvoiceLineItem
 import com.example.model.PaymentStatus
 import com.example.model.Party
 import com.example.model.TaxType
+import com.example.ui.components.AiSmartScanDialog
 import com.example.ui.theme.MonoAmountStyle
 import com.example.util.IndianGstCalculator
 
@@ -82,21 +89,31 @@ fun InvoiceEditorScreen(
     onSave: (Invoice, Boolean) -> Unit,
     initialCustomer: Party? = null,
     onQuickAddCustomer: (Party) -> Unit = {},
+    existingInvoices: List<Invoice> = emptyList(),
+    aiSmartScanEnabled: Boolean = true,
+    openAiScanOnStart: Boolean = false,
+    onScanOrderImage: suspend (Uri, BillType) -> Result<Invoice> = { _, _ -> Result.failure(UnsupportedOperationException()) },
+    onScanOrderText: suspend (String, BillType) -> Result<Invoice> = { _, _ -> Result.failure(UnsupportedOperationException()) },
 ) {
     BackHandler(onBack = onBack)
 
     val isEdit = initialInvoice != null && initialInvoice.id.isNotBlank()
-    val defaultInvNo = remember(initialInvoice, profile) {
-        initialInvoice?.invoiceNumber?.takeIf { it.isNotBlank() }
-            ?: "${profile.invoicePrefix}${profile.nextInvoiceNumber}"
-    }
-
     var billType by remember {
         mutableStateOf(
             if (initialInvoice != null) BillType.fromRaw(initialInvoice.billType) else defaultBillType,
         )
     }
-    var invoiceNumber by remember { mutableStateOf(defaultInvNo) }
+    val initialSuggestedInvNo = remember(initialInvoice, existingInvoices, profile, defaultBillType) {
+        initialInvoice?.invoiceNumber?.takeIf { it.isNotBlank() }
+            ?: IndianGstCalculator.suggestNextInvoiceNumber(
+                existingInvoices = existingInvoices,
+                billType = defaultBillType,
+                profile = profile,
+            )
+    }
+
+    var invoiceNumber by remember { mutableStateOf(initialSuggestedInvNo) }
+    var hasManuallyEditedInvoiceNo by remember { mutableStateOf(isEdit) }
     var invoiceDate by remember { mutableStateOf(initialInvoice?.invoiceDate?.ifBlank { IndianGstCalculator.todayFormatted() } ?: IndianGstCalculator.todayFormatted()) }
     var paymentStatus by remember { mutableStateOf(PaymentStatus.fromRaw(initialInvoice?.paymentStatus)) }
     var paymentMode by remember { mutableStateOf(initialInvoice?.paymentMode ?: "Credit") }
@@ -112,9 +129,17 @@ fun InvoiceEditorScreen(
     var buyerState by remember { mutableStateOf(initialInvoice?.buyerState ?: initialCustomer?.state ?: "") }
     var buyerMobile by remember { mutableStateOf(initialInvoice?.buyerMobile ?: initialCustomer?.mobile ?: "") }
 
-    // Consignee (Ship To)
-    var consigneeName by remember { mutableStateOf(initialInvoice?.consigneeName ?: initialCustomer?.consigneeName ?: "") }
-    var consigneeAddress by remember { mutableStateOf(initialInvoice?.consigneeAddress ?: initialCustomer?.consigneeAddress ?: "") }
+    // Consignee (Ship To) — "Same as Billing Address" checked by default unless separate shipping address exists
+    val initBillingCombined = listOf(buyerAddress, buyerCityPin).filter { it.isNotBlank() }.joinToString(", ")
+    val initShipAddrRaw = initialInvoice?.consigneeAddress ?: initialCustomer?.consigneeAddress ?: ""
+    val initShipNameRaw = initialInvoice?.consigneeName ?: initialCustomer?.consigneeName ?: ""
+    val hasDistinctInitialShipping = initShipAddrRaw.isNotBlank() &&
+        !initShipAddrRaw.trim().equals(initBillingCombined.trim(), ignoreCase = true) &&
+        !initShipAddrRaw.trim().equals(buyerAddress.trim(), ignoreCase = true)
+
+    var sameAsBillingAddress by remember { mutableStateOf(!hasDistinctInitialShipping) }
+    var consigneeName by remember { mutableStateOf(initShipNameRaw) }
+    var consigneeAddress by remember { mutableStateOf(initShipAddrRaw) }
     var consigneeState by remember { mutableStateOf(initialInvoice?.consigneeState ?: initialCustomer?.consigneeState ?: "") }
 
     // Dispatch Details
@@ -140,13 +165,34 @@ fun InvoiceEditorScreen(
     var showPartyPicker by remember { mutableStateOf(false) }
     var showQuickAddCustomerDialog by remember { mutableStateOf(false) }
     var showAddItemDialog by remember { mutableStateOf(false) }
+    var showAiSmartScanDialog by remember { mutableStateOf(openAiScanOnStart) }
+    var aiScanBannerMessage by remember { mutableStateOf<String?>(null) }
     var editingItemIndex by remember { mutableStateOf<Int?>(null) }
     var validationError by remember { mutableStateOf<String?>(null) }
+
+    val isDuplicateInvoiceNo = remember(invoiceNumber, existingInvoices, initialInvoice?.id) {
+        IndianGstCalculator.isDuplicateInvoiceNumber(
+            candidate = invoiceNumber,
+            existingInvoices = existingInvoices,
+            excludeInvoiceId = initialInvoice?.id.orEmpty(),
+        )
+    }
+
+    val effectiveBillingAddress = remember(buyerAddress, buyerCityPin) {
+        listOf(buyerAddress.trim(), buyerCityPin.trim()).filter { it.isNotBlank() }.distinct().joinToString(", ")
+    }
+    val effectiveConsigneeName = if (sameAsBillingAddress) buyerName.trim() else consigneeName.trim().ifBlank { buyerName.trim() }
+    val effectiveConsigneeAddress = if (sameAsBillingAddress) effectiveBillingAddress else consigneeAddress.trim().ifBlank { effectiveBillingAddress }
+    val effectiveConsigneeState = if (sameAsBillingAddress) {
+        buyerState.trim().ifBlank { IndianGstCalculator.stateNameFromGstin(buyerGstin) }
+    } else {
+        consigneeState.trim().ifBlank { buyerState.trim() }
+    }
 
     val liveCalculated = remember(
         invoiceNumber, invoiceDate, billType, paymentStatus, paymentMode, ewayBillNumber,
         deliveryNote, vehicleNumber, buyerName, buyerAddress, buyerCityPin, buyerGstin,
-        buyerState, buyerMobile, consigneeName, consigneeAddress, consigneeState,
+        buyerState, buyerMobile, effectiveConsigneeName, effectiveConsigneeAddress, effectiveConsigneeState,
         buyerOrderNo, buyerOrderDate, dispatchDocNo, deliveryNoteDate, dispatchedThrough,
         destination, termsOfDelivery, taxType, items, notes,
     ) {
@@ -167,11 +213,11 @@ fun InvoiceEditorScreen(
                 buyerAddress = buyerAddress.trim(),
                 buyerCityPin = buyerCityPin.trim(),
                 buyerGstin = buyerGstin.trim().uppercase(),
-                buyerState = buyerState.trim(),
+                buyerState = buyerState.trim().ifBlank { IndianGstCalculator.stateNameFromGstin(buyerGstin) },
                 buyerMobile = buyerMobile.trim(),
-                consigneeName = consigneeName.trim(),
-                consigneeAddress = consigneeAddress.trim(),
-                consigneeState = consigneeState.trim(),
+                consigneeName = effectiveConsigneeName,
+                consigneeAddress = effectiveConsigneeAddress,
+                consigneeState = effectiveConsigneeState,
                 buyerOrderNo = buyerOrderNo.trim(),
                 buyerOrderDate = buyerOrderDate.trim(),
                 dispatchDocNo = dispatchDocNo.trim(),
@@ -225,6 +271,7 @@ fun InvoiceEditorScreen(
                         onClick = {
                             when {
                                 invoiceNumber.isBlank() -> validationError = "Enter an Invoice Number."
+                                isDuplicateInvoiceNo -> validationError = "Invoice #${invoiceNumber.trim()} already exists. Enter a unique invoice number."
                                 buyerName.isBlank() -> validationError = "Enter Buyer / Party Name."
                                 items.isEmpty() -> validationError = "Add at least one goods line item."
                                 else -> {
@@ -233,7 +280,7 @@ fun InvoiceEditorScreen(
                                 }
                             }
                         },
-                        enabled = !busy,
+                        enabled = !busy && !isDuplicateInvoiceNo,
                         modifier = Modifier.height(48.dp).testTag("save_invoice_button"),
                     ) {
                         Icon(Icons.Filled.Save, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -267,13 +314,58 @@ fun InvoiceEditorScreen(
                 }
             }
 
+            if (aiSmartScanEnabled) {
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
+                    ),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FilledTonalButton(
+                            onClick = { showAiSmartScanDialog = true },
+                            enabled = !busy,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("editor_ai_autofill_button"),
+                        ) {
+                            Icon(Icons.Filled.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(stringResource(R.string.ai_scan_button_label))
+                        }
+                        Text(
+                            text = aiScanBannerMessage
+                                ?: "Scan a weighbridge/dharamkanta slip, old bill photo, or paste WhatsApp order text (English/Hindi/Hinglish).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+
             // Bill Type & Invoice Meta Card
             EditorSectionCard(title = "Invoice & Transport Details") {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     BillType.entries.forEach { type ->
                         FilterChip(
                             selected = billType == type,
-                            onClick = { billType = type },
+                            onClick = {
+                                billType = type
+                                if (!isEdit && !hasManuallyEditedInvoiceNo) {
+                                    invoiceNumber = IndianGstCalculator.suggestNextInvoiceNumber(
+                                        existingInvoices = existingInvoices,
+                                        billType = type,
+                                        profile = profile,
+                                    )
+                                }
+                            },
                             label = { Text(if (type == BillType.SALE) "Sale Invoice (Stock Out)" else "Purchase Bill (Stock In)") },
                             modifier = Modifier.testTag("editor_type_${type.name.lowercase()}"),
                         )
@@ -282,8 +374,22 @@ fun InvoiceEditorScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
                         value = invoiceNumber,
-                        onValueChange = { invoiceNumber = it },
+                        onValueChange = {
+                            invoiceNumber = it
+                            hasManuallyEditedInvoiceNo = true
+                            if (validationError?.contains("Invoice #", ignoreCase = true) == true) {
+                                validationError = null
+                            }
+                        },
                         label = { Text("Invoice No *") },
+                        isError = isDuplicateInvoiceNo,
+                        supportingText = {
+                            if (isDuplicateInvoiceNo) {
+                                Text("Duplicate invoice # — must be unique")
+                            } else if (!isEdit) {
+                                Text("Auto-next • Editable")
+                            }
+                        },
                         singleLine = true,
                         modifier = Modifier.weight(1f).testTag("editor_invoice_no"),
                     )
@@ -408,43 +514,86 @@ fun InvoiceEditorScreen(
                 )
             }
 
-            // Consignee (Ship To) Card
+            // Consignee (Ship To) Card with "Same as Billing Address" Toggle (Checked by Default)
             EditorSectionCard(
-                title = "Consignee (Ship To)",
-                trailingAction = {
-                    TextButton(
-                        onClick = {
-                            consigneeName = buyerName
-                            consigneeAddress = buyerAddress
-                            consigneeState = buyerState
-                        },
-                    ) {
-                        Text("Same as Buyer")
-                    }
-                },
+                title = "Shipped To / Consignee Address",
             ) {
-                OutlinedTextField(
-                    value = consigneeName,
-                    onValueChange = { consigneeName = it },
-                    label = { Text("Consignee Name") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = consigneeAddress,
-                        onValueChange = { consigneeAddress = it },
-                        label = { Text("Ship To Address / City") },
-                        singleLine = true,
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            sameAsBillingAddress = !sameAsBillingAddress
+                            if (!sameAsBillingAddress && consigneeName.isBlank()) {
+                                consigneeName = buyerName
+                                consigneeAddress = effectiveBillingAddress
+                                consigneeState = buyerState
+                            }
+                        }
+                        .padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.weight(1f),
-                    )
-                    OutlinedTextField(
-                        value = consigneeState,
-                        onValueChange = { consigneeState = it },
-                        label = { Text("Ship State") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
-                    )
+                    ) {
+                        Checkbox(
+                            checked = sameAsBillingAddress,
+                            onCheckedChange = { checked ->
+                                sameAsBillingAddress = checked
+                                if (!checked && consigneeName.isBlank()) {
+                                    consigneeName = buyerName
+                                    consigneeAddress = effectiveBillingAddress
+                                    consigneeState = buyerState
+                                }
+                            },
+                            modifier = Modifier.testTag("editor_same_as_billing_checkbox"),
+                        )
+                        Column {
+                            Text(
+                                text = stringResource(R.string.shipping_same_as_billing),
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = if (sameAsBillingAddress) {
+                                    "Auto-filled from Billing Address • Place of Supply: ${IndianGstCalculator.formatStateWithCode(effectiveConsigneeState, buyerGstin).ifBlank { "Auto" }}"
+                                } else {
+                                    "Enter separate Shipped To / Consignee address below"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+
+                AnimatedVisibility(visible = !sameAsBillingAddress) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedTextField(
+                            value = consigneeName,
+                            onValueChange = { consigneeName = it },
+                            label = { Text("Consignee Name") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth().testTag("editor_consignee_name"),
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            OutlinedTextField(
+                                value = consigneeAddress,
+                                onValueChange = { consigneeAddress = it },
+                                label = { Text("Ship To Address / City") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f).testTag("editor_consignee_address"),
+                            )
+                            OutlinedTextField(
+                                value = consigneeState,
+                                onValueChange = { consigneeState = it },
+                                label = { Text("Ship State") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f).testTag("editor_consignee_state"),
+                            )
+                        }
+                    }
                 }
             }
 
@@ -803,6 +952,57 @@ fun InvoiceEditorScreen(
             },
         )
     }
+
+    if (showAiSmartScanDialog) {
+        AiSmartScanDialog(
+            onDismiss = { showAiSmartScanDialog = false },
+            onScanImage = { uri -> onScanOrderImage(uri, billType) },
+            onScanText = { text -> onScanOrderText(text, billType) },
+            onExtracted = { scanned ->
+                if (scanned.invoiceDate.isNotBlank()) invoiceDate = scanned.invoiceDate
+                if (scanned.vehicleNumber.isNotBlank()) vehicleNumber = scanned.vehicleNumber
+                if (scanned.ewayBillNumber.isNotBlank()) ewayBillNumber = scanned.ewayBillNumber
+                if (scanned.deliveryNote.isNotBlank()) deliveryNote = scanned.deliveryNote
+                if (scanned.paymentMode.isNotBlank()) paymentMode = scanned.paymentMode
+                if (scanned.buyerName.isNotBlank() && !scanned.buyerName.equals("Scanned Party", ignoreCase = true)) {
+                    buyerName = scanned.buyerName
+                }
+                if (scanned.buyerAddress.isNotBlank()) buyerAddress = scanned.buyerAddress
+                if (scanned.buyerCityPin.isNotBlank()) buyerCityPin = scanned.buyerCityPin
+                if (scanned.buyerGstin.isNotBlank()) buyerGstin = scanned.buyerGstin
+                if (scanned.buyerMobile.isNotBlank()) buyerMobile = scanned.buyerMobile
+                val resolvedState = scanned.buyerState.ifBlank { IndianGstCalculator.stateNameFromGstin(scanned.buyerGstin) }
+                if (resolvedState.isNotBlank()) {
+                    buyerState = resolvedState
+                    taxType = IndianGstCalculator.detectTaxType(profile.state, resolvedState)
+                } else if (scanned.taxType.isNotBlank()) {
+                    taxType = TaxType.fromRaw(scanned.taxType)
+                }
+
+                // Only unlock separate Shipping Address if scanned consignee explicitly differs from billing
+                val scannedBilling = listOf(scanned.buyerAddress, scanned.buyerCityPin).filter { it.isNotBlank() }.joinToString(", ")
+                val hasDistinctShip = scanned.consigneeAddress.isNotBlank() &&
+                    !scanned.consigneeAddress.equals(scannedBilling, ignoreCase = true) &&
+                    !scanned.consigneeAddress.equals(scanned.buyerAddress, ignoreCase = true)
+                if (hasDistinctShip) {
+                    sameAsBillingAddress = false
+                    consigneeName = scanned.consigneeName.ifBlank { scanned.buyerName }
+                    consigneeAddress = scanned.consigneeAddress
+                    consigneeState = scanned.consigneeState.ifBlank { resolvedState }
+                } else {
+                    sameAsBillingAddress = true
+                }
+
+                if (scanned.items.isNotEmpty()) {
+                    val recomputed = scanned.items.map { IndianGstCalculator.computeLineItem(it, taxType) }
+                    items = recomputed
+                }
+                aiScanBannerMessage = "✨ Auto-filled from AI scan! Review Party, Weight (Ton), Rate & GST before saving."
+                validationError = null
+                showAiSmartScanDialog = false
+            },
+        )
+    }
 }
 
 @Composable
@@ -924,9 +1124,9 @@ private fun LineItemDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    val qty = qtyText.toDoubleOrNull() ?: 0.0
-                    val rate = rateText.toDoubleOrNull() ?: 0.0
-                    val gst = if (taxType == TaxType.EXEMPT) 0.0 else (gstText.toDoubleOrNull() ?: 0.0)
+                    val qty = IndianGstCalculator.parseDecimalNumber(qtyText)
+                    val rate = IndianGstCalculator.parseDecimalNumber(rateText)
+                    val gst = if (taxType == TaxType.EXEMPT) 0.0 else IndianGstCalculator.parseDecimalNumber(gstText)
                     if (description.isNotBlank() && qty > 0.0) {
                         onSave(
                             InvoiceLineItem(
@@ -935,7 +1135,7 @@ private fun LineItemDialog(
                                 hsnSac = hsnSac.trim(),
                                 quantity = qty,
                                 rate = rate,
-                                unit = unit.trim().uppercase().ifBlank { "PCS" },
+                                unit = unit.trim().uppercase().ifBlank { "TON" },
                                 gstRate = gst,
                             ),
                         )

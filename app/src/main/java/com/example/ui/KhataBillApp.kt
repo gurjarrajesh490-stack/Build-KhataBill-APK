@@ -118,6 +118,7 @@ private sealed interface SubScreen {
         val invoice: Invoice?,
         val defaultType: BillType,
         val initialCustomer: Party? = null,
+        val openAiScanOnStart: Boolean = false,
     ) : SubScreen
 }
 
@@ -151,6 +152,7 @@ fun KhataBillApp(
                     repository = dataStore,
                     aiBillExtractor = AiBillExtractor(),
                     currentUserId = currentUserId,
+                    appContext = app.applicationContext,
                 )
             }
         },
@@ -162,6 +164,7 @@ fun KhataBillApp(
     val partiesState by viewModel.partiesState.collectAsStateWithLifecycle()
     val movementsState by viewModel.stockMovementsState.collectAsStateWithLifecycle()
     val bulkState by viewModel.bulkState.collectAsStateWithLifecycle()
+    val aiSmartScanEnabled by viewModel.aiSmartScanEnabled.collectAsStateWithLifecycle()
     val busy by viewModel.busy.collectAsStateWithLifecycle()
     val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
 
@@ -230,6 +233,8 @@ fun KhataBillApp(
     val inventoryList = (inventoryState as? UiState.Success)?.data ?: emptyList()
     val partiesList = (partiesState as? UiState.Success)?.data ?: emptyList()
 
+    var billsSelectedCount by remember { mutableStateOf(0) }
+
     when (val active = subScreen) {
         is SubScreen.EditInvoice -> {
             InvoiceEditorScreen(
@@ -247,6 +252,15 @@ fun KhataBillApp(
                 },
                 initialCustomer = active.initialCustomer,
                 onQuickAddCustomer = { viewModel.saveParty(it) },
+                existingInvoices = invoicesList,
+                aiSmartScanEnabled = aiSmartScanEnabled,
+                openAiScanOnStart = active.openAiScanOnStart,
+                onScanOrderImage = { uri, bType ->
+                    viewModel.scanOrderForAutoFill(context = context, imageUri = uri, billType = bType)
+                },
+                onScanOrderText = { text, bType ->
+                    viewModel.scanOrderForAutoFill(context = context, pastedText = text, billType = bType)
+                },
             )
             return
         }
@@ -358,7 +372,7 @@ fun KhataBillApp(
             contentWindowInsets = WindowInsets.safeDrawing,
             snackbarHost = { SnackbarHost(snackbarHostState) },
             floatingActionButton = {
-                if (currentTab == MainTab.BILLS) {
+                if (currentTab == MainTab.BILLS && billsSelectedCount == 0) {
                     ExtendedFloatingActionButton(
                         onClick = { subScreen = SubScreen.EditInvoice(null, BillType.SALE) },
                         icon = { Icon(Icons.Filled.Add, contentDescription = null) },
@@ -435,10 +449,13 @@ fun KhataBillApp(
 
                         MainTab.BILLS -> BillsScreen(
                             invoicesState = invoicesState,
+                            profile = activeProfile,
                             onOpenInvoice = { inv -> subScreen = SubScreen.PreviewInvoice(inv.id) },
                             onCreateSale = { subScreen = SubScreen.EditInvoice(null, BillType.SALE) },
                             onCreatePurchase = { subScreen = SubScreen.EditInvoice(null, BillType.PURCHASE) },
                             onOpenBulkUpload = { subScreen = SubScreen.BulkUpload },
+                            onShowMessage = viewModel::showMessage,
+                            onSelectionCountChanged = { billsSelectedCount = it },
                         )
 
                         MainTab.CUSTOMERS -> CustomersScreen(
@@ -474,6 +491,17 @@ fun KhataBillApp(
                             isCloudSignedIn = isCloudSignedIn,
                             isSigningIn = isSigningInWithGoogle,
                             busy = busy,
+                            aiSmartScanEnabled = aiSmartScanEnabled,
+                            onToggleAiSmartScan = viewModel::setAiSmartScanEnabled,
+                            onQuickTriggerAiScan = {
+                                subScreen = SubScreen.EditInvoice(
+                                    invoice = null,
+                                    defaultType = BillType.SALE,
+                                    openAiScanOnStart = true,
+                                )
+                            },
+                            onOpenBulkUpload = { subScreen = SubScreen.BulkUpload },
+                            onOpenBulkPdfExport = { currentTab = MainTab.BILLS },
                             onSaveProfile = { viewModel.saveProfile(it) },
                             onSaveParty = { viewModel.saveParty(it) },
                             onDeleteParty = { viewModel.deleteParty(it) },

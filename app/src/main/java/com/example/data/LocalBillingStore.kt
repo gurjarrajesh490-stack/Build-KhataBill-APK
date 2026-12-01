@@ -191,7 +191,12 @@ class LocalBillingStore(context: Context) : BillingDataStore {
     ): Result<Invoice> =
         mutex.withLock {
             runCatching {
-                val calculated = IndianGstCalculator.recalculateInvoice(rawInvoice, enableRoundOff = true)
+                val normalizedInput = IndianGstCalculator.normalizeInvoice(
+                    invoice = rawInvoice,
+                    sellerState = _profile.value?.state.orEmpty(),
+                    parties = _parties.value,
+                )
+                val calculated = IndianGstCalculator.recalculateInvoice(normalizedInput, enableRoundOff = true)
                 require(calculated.invoiceNumber.isNotBlank()) { "Invoice number is required." }
                 require(calculated.buyerName.isNotBlank()) { "Buyer / Party name is required." }
 
@@ -356,15 +361,24 @@ class LocalBillingStore(context: Context) : BillingDataStore {
                     restoredInventoryCount++
                 }
 
-                // 3. Merge Invoices
-                val invoiceList = _invoices.value.toMutableList()
+                // 3. Merge Invoices (with automatic shipping address fallback & complete GST normalization)
+                val sellerStateForRestore = bundle.businessProfile?.state?.takeIf { it.isNotBlank() }
+                    ?: _profile.value?.state
+                    ?: "Rajasthan"
+                val invoiceList = _invoices.value.map { existingInv ->
+                    IndianGstCalculator.normalizeInvoice(
+                        invoice = existingInv,
+                        sellerState = sellerStateForRestore,
+                        parties = _parties.value,
+                    )
+                }.toMutableList()
                 var restoredInvoicesCount = 0
                 for (rawInv in bundle.invoices) {
-                    val inv = if (rawInv.items.isNotEmpty() && rawInv.grandTotal <= 0.0) {
-                        IndianGstCalculator.recalculateInvoice(rawInv, enableRoundOff = true)
-                    } else {
-                        rawInv
-                    }
+                    val inv = IndianGstCalculator.normalizeInvoice(
+                        invoice = rawInv,
+                        sellerState = sellerStateForRestore,
+                        parties = _parties.value,
+                    )
                     val key = "${inv.invoiceNumber.trim().lowercase(Locale.US)}|${inv.billType}|${inv.buyerName.trim().lowercase(Locale.US)}"
                     val idx = invoiceList.indexOfFirst {
                         "${it.invoiceNumber.trim().lowercase(Locale.US)}|${it.billType}|${it.buyerName.trim().lowercase(Locale.US)}" == key
@@ -685,16 +699,24 @@ class LocalBillingStore(context: Context) : BillingDataStore {
             if (raw.isBlank()) return
             val bundle = BackupRestoreManager.parseBackupJson(raw)
             val now = Timestamp.now()
-            _profile.value = bundle.businessProfile?.copy(id = OFFLINE_USER_ID, userId = OFFLINE_USER_ID)
-            _parties.value = bundle.parties.map {
+            val loadedProfile = bundle.businessProfile?.copy(id = OFFLINE_USER_ID, userId = OFFLINE_USER_ID)
+            val loadedParties = bundle.parties.map {
                 it.copy(id = it.id.ifBlank { newId() }, userId = OFFLINE_USER_ID, createdAt = now, updatedAt = now)
             }.sortedBy { it.name.lowercase(Locale.US) }
+            val sellerState = loadedProfile?.state.orEmpty()
+            val normalizedInvoices = bundle.invoices.map { rawInv ->
+                IndianGstCalculator.normalizeInvoice(
+                    invoice = rawInv,
+                    sellerState = sellerState,
+                    parties = loadedParties,
+                ).copy(id = rawInv.id.ifBlank { newId() }, userId = OFFLINE_USER_ID, createdAt = now, updatedAt = now)
+            }
+            _profile.value = loadedProfile
+            _parties.value = loadedParties
             _inventory.value = bundle.inventory.map {
                 it.copy(id = it.id.ifBlank { newId() }, userId = OFFLINE_USER_ID, createdAt = now, updatedAt = now)
             }.sortedBy { it.name.lowercase(Locale.US) }
-            _invoices.value = bundle.invoices.map {
-                it.copy(id = it.id.ifBlank { newId() }, userId = OFFLINE_USER_ID, createdAt = now, updatedAt = now)
-            }
+            _invoices.value = normalizedInvoices
 
             // Load stock movements if present
             val root = JSONObject(raw)

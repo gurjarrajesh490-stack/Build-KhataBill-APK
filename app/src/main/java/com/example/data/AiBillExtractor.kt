@@ -400,15 +400,56 @@ class AiBillExtractor {
         }
     }
 
+    /**
+     * Quick single-invoice AI Auto-Fill from either a weighbridge/dharamkanta slip / bill photo
+     * OR pasted WhatsApp order text (English / Hindi / Hinglish).
+     * Uses Firebase AI Logic (gemini-3.8-flash) when available, with 100% on-device OCR/parser fallback.
+     */
+    suspend fun extractSingleOrderForAutoFill(
+        context: Context,
+        imageUri: Uri? = null,
+        pastedText: String = "",
+        sellerState: String,
+        defaultBillType: BillType,
+    ): Result<Invoice> = withContext(Dispatchers.IO) {
+        val result = when {
+            imageUri != null -> extractFromImageUri(
+                context = context,
+                uri = imageUri,
+                fileName = "smart_scan_photo.jpg",
+                sellerState = sellerState,
+                defaultBillType = defaultBillType,
+            )
+            pastedText.isNotBlank() -> extractFromArbitraryText(
+                rawText = pastedText,
+                fileName = "whatsapp_order.txt",
+                sellerState = sellerState,
+                defaultBillType = defaultBillType,
+            )
+            else -> Result.failure(IllegalArgumentException("Please pick a photo or paste order text first."))
+        }
+        result.mapCatching { drafts ->
+            val first = drafts.firstOrNull()?.invoice
+                ?: throw IllegalStateException("No bill or order details could be extracted.")
+            IndianGstCalculator.normalizeInvoice(first, sellerState = sellerState)
+        }
+    }
+
     private fun buildExtractionPrompt(sellerState: String, defaultBillType: BillType): String = """
-        Extract every Indian GST Tax Invoice or commercial bill found in the input into structured JSON.
+        Extract every Indian GST Tax Invoice, weighbridge / dharamkanta weight slip, commercial bill, or WhatsApp order message (in English, Hindi, or Hinglish) found in the input into structured JSON.
         Seller home state is "$sellerState". Default billType is "${defaultBillType.name}" unless clearly marked as a Purchase Bill or Sale Invoice.
-        Capture EVERY visible field accurately:
-        - invoiceNumber, invoiceDate (dd/MM/yyyy), ewayBillNumber, paymentMode, deliveryNote, vehicleNumber
-        - Buyer (Bill To): buyerName, buyerAddress, buyerCityPin, buyerGstin, buyerState, buyerMobile
-        - Consignee (Ship To): consigneeName, consigneeAddress, consigneeState
+        Capture EVERY visible or mentioned field accurately:
+        - invoiceNumber (leave empty if this is a weighbridge slip or WhatsApp order with no bill number), invoiceDate (dd/MM/yyyy), ewayBillNumber, paymentMode, deliveryNote, vehicleNumber (e.g. RJ32GD0192, UP16AB1234)
+        - Buyer (Bill To): buyerName, buyerAddress, buyerCityPin, buyerGstin (15-char GSTIN if present), buyerState (infer from GSTIN prefix or address), buyerMobile
+        - Consignee (Ship To): consigneeName, consigneeAddress, consigneeState (if no separate shipping address is given, copy buyerName, buyerAddress, buyerState)
         - Dispatch details: buyerOrderNo, buyerOrderDate, dispatchDocNo, deliveryNoteDate, dispatchedThrough, destination, termsOfDelivery
-        - Line items: description (goods name without row numbering), hsnSac, quantity (keep exact decimals like 43.995), unit (TON, KG, PCS, etc.), rate (unit rate before tax), gstRate (total GST percentage like 5 for IGST 5% or 2.5+2.5 CGST/SGST).
+        - Line items:
+          * description (goods name without row numbering, e.g. "20mm Grit", "Dust", "Rodi", "Cement")
+          * hsnSac (e.g. 251710 if present)
+          * quantity: CRITICAL — preserve the EXACT decimal weight in Tons/unit as a floating point number (e.g. "3.10 Ton" -> 3.1, "43.995 MT" -> 43.995, "18.450 Ton" -> 18.45). NEVER multiply decimals by 100 (e.g. never turn 3.10 into 310). If a weighbridge slip lists Net Weight in KG (e.g. 3100 kg or 18450 kg) and rate is per TON/MT, convert Net Weight to exact Tons (3.10 or 18.45) with unit "TON".
+          * unit (TON, KG, QTL, PCS, BAG, MTR, CFT, NOS)
+          * rate (unit rate before tax)
+          * gstRate (total GST percentage like 5 for IGST 5% or 2.5+2.5 CGST/SGST, 12, 18, 28, or 0).
         - taxType: IGST if IGST is charged or inter-state; CGST_SGST if CGST+SGST is charged or intra-state; EXEMPT if 0% tax.
         Return empty strings for fields not present.
     """.trimIndent()
