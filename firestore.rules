@@ -1,0 +1,310 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- GLOBAL HARDENED PRIMITIVES ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isStr(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    function isOptStr(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isNum(val, minVal, maxVal) {
+      return val is number && val >= minVal && val <= maxVal;
+    }
+
+    function isValidTs(val) {
+      return val is timestamp && val <= request.time;
+    }
+
+    // --- ENTITY VALIDATION BLUEPRINTS ---
+
+    function isValidBusinessProfile(data, userId) {
+      return data.userId == userId &&
+        data.companyName is string && data.companyName.size() >= 1 && data.companyName.size() <= 150 &&
+        data.state is string && data.state.size() >= 1 && data.state.size() <= 100 &&
+        data.nextInvoiceNumber is int && data.nextInvoiceNumber >= 1 && data.nextInvoiceNumber <= 99999999 &&
+        isOptStr(data, 'address', 400) &&
+        isOptStr(data, 'city', 100) &&
+        isOptStr(data, 'email', 150) &&
+        isOptStr(data, 'gstin', 20) &&
+        isOptStr(data, 'mobile', 30) &&
+        isOptStr(data, 'bankName', 150) &&
+        isOptStr(data, 'accountNo', 50) &&
+        isOptStr(data, 'ifscCode', 20) &&
+        isOptStr(data, 'panNo', 20) &&
+        isOptStr(data, 'declaration', 500) &&
+        isOptStr(data, 'signatoryName', 100) &&
+        isOptStr(data, 'invoicePrefix', 20) &&
+        isOptStr(data, 'logoBase64', 150000) &&
+        isOptStr(data, 'signatureBase64', 150000) &&
+        (!('invoiceTemplate' in data) || data.invoiceTemplate in ['CLASSIC_GST', 'SIMPLE', 'PROFESSIONAL', 'MODERN']) &&
+        isValidTs(data.createdAt) &&
+        isValidTs(data.updatedAt);
+    }
+
+    function isValidParty(data, userId) {
+      return data.userId == userId &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 150 &&
+        data.partyType in ['BUYER', 'SUPPLIER', 'BOTH'] &&
+        isStr(data.state, 100) &&
+        isOptStr(data, 'address', 400) &&
+        isOptStr(data, 'cityPin', 150) &&
+        isOptStr(data, 'gstin', 20) &&
+        isOptStr(data, 'mobile', 30) &&
+        isOptStr(data, 'email', 150) &&
+        isOptStr(data, 'consigneeName', 150) &&
+        isOptStr(data, 'consigneeAddress', 300) &&
+        isOptStr(data, 'consigneeState', 100) &&
+        isValidTs(data.createdAt) &&
+        isValidTs(data.updatedAt);
+    }
+
+    function isValidInventoryItem(data, userId) {
+      return data.userId == userId &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 150 &&
+        data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 20 &&
+        isNum(data.currentStock, -999999999, 999999999) &&
+        isNum(data.saleRate, 0, 999999999) &&
+        isNum(data.gstRate, 0, 100) &&
+        (!('minStockAlert' in data) || isNum(data.minStockAlert, 0, 999999999)) &&
+        (!('purchaseRate' in data) || isNum(data.purchaseRate, 0, 999999999)) &&
+        isOptStr(data, 'hsnSac', 20) &&
+        isOptStr(data, 'category', 80) &&
+        isOptStr(data, 'description', 300) &&
+        isValidTs(data.createdAt) &&
+        isValidTs(data.updatedAt);
+    }
+
+    function isValidInvoice(data, userId) {
+      return data.userId == userId &&
+        data.invoiceNumber is string && data.invoiceNumber.size() >= 1 && data.invoiceNumber.size() <= 50 &&
+        data.invoiceDate is string && data.invoiceDate.size() >= 1 && data.invoiceDate.size() <= 30 &&
+        data.billType in ['SALE', 'PURCHASE'] &&
+        data.paymentStatus in ['PAID', 'UNPAID', 'PARTIAL'] &&
+        data.source in ['MANUAL', 'BULK_CSV', 'BULK_AI'] &&
+        data.buyerName is string && data.buyerName.size() >= 1 && data.buyerName.size() <= 150 &&
+        data.taxType in ['IGST', 'CGST_SGST', 'EXEMPT'] &&
+        data.items is list && data.items.size() <= 50 && (data.items.size() == 0 || data.items[0] is map) &&
+        isNum(data.totalQty, 0, 999999999) &&
+        isNum(data.taxableValue, 0, 999999999999) &&
+        isNum(data.igstAmount, 0, 999999999999) &&
+        isNum(data.cgstAmount, 0, 999999999999) &&
+        isNum(data.sgstAmount, 0, 999999999999) &&
+        isNum(data.totalTax, 0, 999999999999) &&
+        isNum(data.roundOff, -100, 100) &&
+        isNum(data.grandTotal, 0, 999999999999) &&
+        data.stockUpdated is bool &&
+        isStr(data.paymentMode, 80) &&
+        isStr(data.ewayBillNumber, 50) &&
+        isStr(data.deliveryNote, 100) &&
+        isStr(data.vehicleNumber, 40) &&
+        isStr(data.buyerAddress, 400) &&
+        isStr(data.buyerCityPin, 150) &&
+        isStr(data.buyerGstin, 25) &&
+        isStr(data.buyerState, 100) &&
+        isStr(data.buyerMobile, 30) &&
+        isStr(data.consigneeName, 150) &&
+        isStr(data.consigneeAddress, 400) &&
+        isStr(data.consigneeState, 100) &&
+        isStr(data.buyerOrderNo, 60) &&
+        isStr(data.buyerOrderDate, 30) &&
+        isStr(data.dispatchDocNo, 60) &&
+        isStr(data.deliveryNoteDate, 30) &&
+        isStr(data.dispatchedThrough, 100) &&
+        isStr(data.destination, 150) &&
+        isStr(data.termsOfDelivery, 200) &&
+        isStr(data.amountInWords, 300) &&
+        isStr(data.notes, 500) &&
+        isValidTs(data.createdAt) &&
+        isValidTs(data.updatedAt);
+    }
+
+    function isValidStockMovement(data, userId) {
+      return data.userId == userId &&
+        data.itemId is string && data.itemId.size() >= 1 && data.itemId.size() <= 128 &&
+        data.itemName is string && data.itemName.size() >= 1 && data.itemName.size() <= 150 &&
+        data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 20 &&
+        data.movementType in ['SALE_OUT', 'PURCHASE_IN', 'BULK_IMPORT', 'ADJUST_IN', 'ADJUST_OUT', 'REVERSAL'] &&
+        isNum(data.quantityDelta, -999999999, 999999999) &&
+        isNum(data.balanceAfter, -999999999, 999999999) &&
+        isOptStr(data, 'hsnSac', 20) &&
+        isOptStr(data, 'referenceInvoiceId', 128) &&
+        isOptStr(data, 'referenceInvoiceNo', 50) &&
+        isOptStr(data, 'partyName', 150) &&
+        isOptStr(data, 'note', 300) &&
+        isValidTs(data.createdAt);
+    }
+
+    // --- COLLECTION RULES ---
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId) &&
+        isValidId(userId) &&
+        incoming().keys().hasAll(['userId', 'companyName', 'state', 'nextInvoiceNumber', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly([
+          'userId', 'companyName', 'address', 'city', 'state', 'email', 'gstin', 'mobile',
+          'bankName', 'accountNo', 'ifscCode', 'panNo', 'declaration', 'signatoryName',
+          'invoicePrefix', 'nextInvoiceNumber', 'logoBase64', 'signatureBase64',
+          'invoiceTemplate', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidBusinessProfile(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+        isValidId(userId) &&
+        isValidBusinessProfile(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'companyName', 'address', 'city', 'state', 'email', 'gstin', 'mobile',
+            'bankName', 'accountNo', 'ifscCode', 'panNo', 'declaration', 'signatoryName',
+            'invoicePrefix', 'nextInvoiceNumber', 'logoBase64', 'signatureBase64',
+            'invoiceTemplate', 'updatedAt'
+          ]) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['nextInvoiceNumber', 'updatedAt'])
+        );
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      match /parties/{partyId} {
+        allow get: if isOwner(userId) && isValidId(partyId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+          isValidId(partyId) &&
+          incoming().keys().hasAll(['userId', 'name', 'partyType', 'state', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly([
+            'userId', 'name', 'partyType', 'address', 'cityPin', 'state', 'gstin', 'mobile',
+            'email', 'consigneeName', 'consigneeAddress', 'consigneeState', 'createdAt', 'updatedAt'
+          ]) &&
+          isValidParty(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+          isValidId(partyId) &&
+          isValidParty(incoming(), userId) &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'partyType', 'address', 'cityPin', 'state', 'gstin', 'mobile',
+            'email', 'consigneeName', 'consigneeAddress', 'consigneeState', 'updatedAt'
+          ]);
+
+        allow delete: if isOwner(userId) && isValidId(partyId);
+      }
+
+      match /inventory/{itemId} {
+        allow get: if isOwner(userId) && isValidId(itemId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+          isValidId(itemId) &&
+          incoming().keys().hasAll(['userId', 'name', 'unit', 'currentStock', 'saleRate', 'gstRate', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly([
+            'userId', 'name', 'hsnSac', 'unit', 'currentStock', 'minStockAlert',
+            'saleRate', 'purchaseRate', 'gstRate', 'category', 'description',
+            'createdAt', 'updatedAt'
+          ]) &&
+          isValidInventoryItem(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+          isValidId(itemId) &&
+          isValidInventoryItem(incoming(), userId) &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['currentStock', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'hsnSac', 'unit', 'currentStock', 'minStockAlert',
+              'saleRate', 'purchaseRate', 'gstRate', 'category', 'description', 'updatedAt'
+            ])
+          );
+
+        allow delete: if isOwner(userId) && isValidId(itemId);
+      }
+
+      match /invoices/{invoiceId} {
+        allow get: if isOwner(userId) && isValidId(invoiceId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+          isValidId(invoiceId) &&
+          incoming().keys().size() == 41 &&
+          isValidInvoice(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+          isValidId(invoiceId) &&
+          isValidInvoice(incoming(), userId) &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().keys().size() == 41 &&
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['paymentStatus', 'paymentMode', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'invoiceNumber', 'invoiceDate', 'billType', 'paymentStatus', 'paymentMode',
+              'ewayBillNumber', 'deliveryNote', 'vehicleNumber', 'buyerName', 'buyerAddress',
+              'buyerCityPin', 'buyerGstin', 'buyerState', 'buyerMobile', 'consigneeName',
+              'consigneeAddress', 'consigneeState', 'buyerOrderNo', 'buyerOrderDate',
+              'dispatchDocNo', 'deliveryNoteDate', 'dispatchedThrough', 'destination',
+              'termsOfDelivery', 'taxType', 'items', 'totalQty', 'taxableValue',
+              'igstAmount', 'cgstAmount', 'sgstAmount', 'totalTax', 'roundOff', 'grandTotal',
+              'amountInWords', 'stockUpdated', 'notes', 'updatedAt'
+            ])
+          );
+
+        allow delete: if isOwner(userId) && isValidId(invoiceId);
+      }
+
+      match /stock_movements/{movementId} {
+        allow get: if isOwner(userId) && isValidId(movementId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+          isValidId(movementId) &&
+          incoming().keys().hasAll([
+            'userId', 'itemId', 'itemName', 'unit', 'movementType',
+            'quantityDelta', 'balanceAfter', 'createdAt'
+          ]) &&
+          incoming().keys().hasOnly([
+            'userId', 'itemId', 'itemName', 'hsnSac', 'unit', 'movementType',
+            'quantityDelta', 'balanceAfter', 'referenceInvoiceId', 'referenceInvoiceNo',
+            'partyName', 'note', 'createdAt'
+          ]) &&
+          isValidStockMovement(incoming(), userId);
+
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(movementId);
+      }
+    }
+  }
+}

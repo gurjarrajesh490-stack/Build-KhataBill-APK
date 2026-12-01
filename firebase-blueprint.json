@@ -1,0 +1,184 @@
+{
+  "entities": {
+    "BusinessProfile": {
+      "title": "BusinessProfile",
+      "description": "Seller company details, GSTIN, bank details, signatory, and invoice numbering configuration.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID" },
+        "companyName": { "type": "string", "description": "Legal company or transport firm name" },
+        "address": { "type": "string", "description": "Full street address" },
+        "city": { "type": "string", "description": "City name" },
+        "state": { "type": "string", "description": "Indian state name used for IGST vs CGST+SGST calculation" },
+        "email": { "type": "string", "description": "Business email address" },
+        "gstin": { "type": "string", "description": "15-character GSTIN" },
+        "mobile": { "type": "string", "description": "Contact mobile number" },
+        "bankName": { "type": "string", "description": "Bank and branch name" },
+        "accountNo": { "type": "string", "description": "Bank account number" },
+        "ifscCode": { "type": "string", "description": "Bank IFSC code" },
+        "panNo": { "type": "string", "description": "Company PAN number" },
+        "declaration": { "type": "string", "description": "Invoice footer declaration text" },
+        "signatoryName": { "type": "string", "description": "Authorised signatory label or name" },
+        "invoicePrefix": { "type": "string", "description": "Optional prefix for invoice numbers" },
+        "nextInvoiceNumber": { "type": "integer", "description": "Next sequential invoice number" },
+        "logoBase64": { "type": "string", "description": "Compressed base64 JPEG company logo" },
+        "signatureBase64": { "type": "string", "description": "Compressed base64 PNG/JPEG authorised signature" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()" }
+      },
+      "required": ["userId", "companyName", "state", "nextInvoiceNumber", "createdAt", "updatedAt"]
+    },
+    "Party": {
+      "title": "Party",
+      "description": "Buyer, consignee, or supplier contact with GSTIN and billing/shipping addresses.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID" },
+        "name": { "type": "string", "description": "Party legal or trade name" },
+        "partyType": { "type": "string", "enum": ["BUYER", "SUPPLIER", "BOTH"], "description": "Role of party" },
+        "address": { "type": "string", "description": "Billing street address" },
+        "cityPin": { "type": "string", "description": "City, state, and PIN code line" },
+        "state": { "type": "string", "description": "State for GST place of supply" },
+        "gstin": { "type": "string", "description": "Party GSTIN" },
+        "mobile": { "type": "string", "description": "Party mobile number" },
+        "email": { "type": "string", "description": "Party email" },
+        "consigneeName": { "type": "string", "description": "Default ship-to consignee name" },
+        "consigneeAddress": { "type": "string", "description": "Default ship-to address" },
+        "consigneeState": { "type": "string", "description": "Default ship-to state" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()" }
+      },
+      "required": ["userId", "name", "partyType", "state", "createdAt", "updatedAt"]
+    },
+    "InventoryItem": {
+      "title": "InventoryItem",
+      "description": "Stock item tracked with automatic quantity updates on invoices and bulk imports.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID" },
+        "name": { "type": "string", "description": "Item or material description (e.g., 20mm Grit)" },
+        "hsnSac": { "type": "string", "description": "HSN or SAC code" },
+        "unit": { "type": "string", "description": "Unit of measure (TON, KG, PCS, BAG, etc.)" },
+        "currentStock": { "type": "number", "description": "Current stock balance supporting 3-decimal weights" },
+        "minStockAlert": { "type": "number", "description": "Threshold for low stock alert" },
+        "saleRate": { "type": "number", "description": "Default selling rate per unit" },
+        "purchaseRate": { "type": "number", "description": "Default purchase rate per unit" },
+        "gstRate": { "type": "number", "description": "Default GST percentage (0, 5, 12, 18, 28)" },
+        "category": { "type": "string", "description": "Inventory category" },
+        "description": { "type": "string", "description": "Optional notes" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()" }
+      },
+      "required": ["userId", "name", "unit", "currentStock", "saleRate", "gstRate", "createdAt", "updatedAt"]
+    },
+    "Invoice": {
+      "title": "Invoice",
+      "description": "Complete Indian GST Tax Invoice or Purchase Bill with transport/dispatch metadata and line items.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID" },
+        "invoiceNumber": { "type": "string", "description": "Invoice number (e.g., 1534)" },
+        "invoiceDate": { "type": "string", "description": "Invoice date in dd/MM/yyyy format" },
+        "billType": { "type": "string", "enum": ["SALE", "PURCHASE"], "description": "Sale deducts stock; Purchase adds stock" },
+        "paymentStatus": { "type": "string", "enum": ["PAID", "UNPAID", "PARTIAL"], "description": "Payment settlement status" },
+        "paymentMode": { "type": "string", "description": "Mode or terms of payment" },
+        "source": { "type": "string", "enum": ["MANUAL", "BULK_CSV", "BULK_AI"], "description": "Origin of bill record" },
+        "ewayBillNumber": { "type": "string", "description": "E-Way Bill number" },
+        "deliveryNote": { "type": "string", "description": "Delivery note reference" },
+        "vehicleNumber": { "type": "string", "description": "Transport vehicle number" },
+        "buyerName": { "type": "string", "description": "Buyer (Bill To) name" },
+        "buyerAddress": { "type": "string", "description": "Buyer address" },
+        "buyerCityPin": { "type": "string", "description": "Buyer city and PIN" },
+        "buyerGstin": { "type": "string", "description": "Buyer GSTIN" },
+        "buyerState": { "type": "string", "description": "Buyer state" },
+        "buyerMobile": { "type": "string", "description": "Buyer mobile number" },
+        "consigneeName": { "type": "string", "description": "Consignee (Ship To) name" },
+        "consigneeAddress": { "type": "string", "description": "Consignee address" },
+        "consigneeState": { "type": "string", "description": "Consignee state" },
+        "buyerOrderNo": { "type": "string", "description": "Buyer order number" },
+        "buyerOrderDate": { "type": "string", "description": "Buyer order date" },
+        "dispatchDocNo": { "type": "string", "description": "Dispatched document number" },
+        "deliveryNoteDate": { "type": "string", "description": "Delivery note date" },
+        "dispatchedThrough": { "type": "string", "description": "Dispatched through carrier" },
+        "destination": { "type": "string", "description": "Delivery destination" },
+        "termsOfDelivery": { "type": "string", "description": "Terms of delivery" },
+        "taxType": { "type": "string", "enum": ["IGST", "CGST_SGST", "EXEMPT"], "description": "GST tax mode" },
+        "items": { "type": "array", "description": "Bounded list (<= 50) of line item maps" },
+        "totalQty": { "type": "number", "description": "Sum of line item quantities" },
+        "taxableValue": { "type": "number", "description": "Subtotal before tax" },
+        "igstAmount": { "type": "number", "description": "Total IGST amount" },
+        "cgstAmount": { "type": "number", "description": "Total CGST amount" },
+        "sgstAmount": { "type": "number", "description": "Total SGST amount" },
+        "totalTax": { "type": "number", "description": "Combined GST tax amount" },
+        "roundOff": { "type": "number", "description": "Round off adjustment" },
+        "grandTotal": { "type": "number", "description": "Final invoice total" },
+        "amountInWords": { "type": "string", "description": "Grand total in Indian Rupees words" },
+        "stockUpdated": { "type": "boolean", "description": "Whether inventory stock was adjusted for this invoice" },
+        "notes": { "type": "string", "description": "Additional invoice notes" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()" }
+      },
+      "required": [
+        "userId",
+        "invoiceNumber",
+        "invoiceDate",
+        "billType",
+        "paymentStatus",
+        "source",
+        "buyerName",
+        "taxType",
+        "items",
+        "totalQty",
+        "taxableValue",
+        "totalTax",
+        "grandTotal",
+        "stockUpdated",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "StockMovement": {
+      "title": "StockMovement",
+      "description": "Audit ledger entry for every automatic or manual stock change.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID" },
+        "itemId": { "type": "string", "description": "Referenced inventory item document ID" },
+        "itemName": { "type": "string", "description": "Inventory item name snapshot" },
+        "hsnSac": { "type": "string", "description": "HSN/SAC snapshot" },
+        "unit": { "type": "string", "description": "Unit snapshot" },
+        "movementType": { "type": "string", "enum": ["SALE_OUT", "PURCHASE_IN", "BULK_IMPORT", "ADJUST_IN", "ADJUST_OUT", "REVERSAL"], "description": "Reason for stock change" },
+        "quantityDelta": { "type": "number", "description": "Positive or negative quantity delta" },
+        "balanceAfter": { "type": "number", "description": "Stock balance after movement" },
+        "referenceInvoiceId": { "type": "string", "description": "Related invoice document ID if any" },
+        "referenceInvoiceNo": { "type": "string", "description": "Related invoice number if any" },
+        "partyName": { "type": "string", "description": "Related buyer or supplier name" },
+        "note": { "type": "string", "description": "Optional movement description" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()" }
+      },
+      "required": ["userId", "itemId", "itemName", "unit", "movementType", "quantityDelta", "balanceAfter", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/BusinessProfile" },
+      "description": "Owner-scoped business profile, GSTIN, bank details, and invoice numbering."
+    },
+    "/users/{userId}/parties/{partyId}": {
+      "schema": { "$ref": "#/entities/Party" },
+      "description": "Owner-scoped buyer, consignee, and supplier directory."
+    },
+    "/users/{userId}/inventory/{itemId}": {
+      "schema": { "$ref": "#/entities/InventoryItem" },
+      "description": "Owner-scoped inventory items with real-time stock quantities."
+    },
+    "/users/{userId}/invoices/{invoiceId}": {
+      "schema": { "$ref": "#/entities/Invoice" },
+      "description": "Owner-scoped sale and purchase GST tax invoices including bulk imported bills."
+    },
+    "/users/{userId}/stock_movements/{movementId}": {
+      "schema": { "$ref": "#/entities/StockMovement" },
+      "description": "Owner-scoped immutable stock movement ledger."
+    }
+  }
+}
