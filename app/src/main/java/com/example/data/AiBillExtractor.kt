@@ -16,14 +16,21 @@ import com.example.model.InvoiceSource
 import com.example.model.PaymentStatus
 import com.example.model.TaxType
 import com.example.util.IndianGstCalculator
+import com.example.util.OfflineInvoiceTextParser
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.Schema
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
@@ -33,11 +40,13 @@ import java.util.UUID
 private const val TAG = "AiBillExtractor"
 
 /**
- * Uses Firebase AI Logic (gemini-3.8-flash) with strict structured JSON Schema output
- * to extract Indian GST Tax Invoices from any uploaded format:
+ * Extracts Indian GST Tax Invoices from any uploaded format:
  * - Bill Photos / Scans (JPEG, PNG, WebP)
- * - PDF Invoices (rendered via Android PdfRenderer)
- * - Arbitrary unstructured text / WhatsApp / Excel / Tally / Vyapar paste dumps
+ * - Single & Multi-page PDF Invoices (up to 60 pages via Android PdfRenderer)
+ * - Tally XML / RedBill / WhatsApp / Excel / raw text files
+ *
+ * Uses Firebase AI Logic (gemini-3.8-flash) when Firebase is configured, and seamlessly falls back
+ * to 100% on-device ML Kit OCR + OfflineInvoiceTextParser when running offline or in standalone APKs.
  */
 class AiBillExtractor {
 
@@ -110,6 +119,9 @@ class AiBillExtractor {
         )
     }
 
+    private fun isFirebaseInitialized(): Boolean =
+        runCatching { FirebaseApp.getInstance() }.isSuccess
+
     suspend fun extractFromImageUri(
         context: Context,
         uri: Uri,
@@ -117,36 +129,55 @@ class AiBillExtractor {
         sellerState: String,
         defaultBillType: BillType,
     ): Result<List<BulkBillDraft>> = withContext(Dispatchers.IO) {
+        val bitmap = decodeScaledBitmap(context, uri, maxDimension = 1600)
+            ?: return@withContext Result.failure(IllegalArgumentException("Could not decode image: $fileName"))
+
         try {
-            val bitmap = decodeScaledBitmap(context, uri, maxDimension = 1600)
-                ?: return@withContext Result.failure(IllegalArgumentException("Could not decode image: $fileName"))
-
-            val prompt = buildExtractionPrompt(sellerState, defaultBillType)
-            val response = withTimeout(60_000L) {
-                model.generateContent(
-                    content {
-                        image(bitmap)
-                        text(prompt)
-                    },
-                )
+            if (isFirebaseInitialized()) {
+                val aiAttempt = runCatching {
+                    val prompt = buildExtractionPrompt(sellerState, defaultBillType)
+                    val response = withTimeout(60_000L) {
+                        model.generateContent(
+                            content {
+                                image(bitmap)
+                                text(prompt)
+                            },
+                        )
+                    }
+                    val jsonText = response.text ?: throw IllegalStateException("AI returned empty response for $fileName")
+                    parseAiBatchJson(jsonText, fileName, "IMAGE_AI", sellerState, defaultBillType)
+                }
+                val aiDrafts = aiAttempt.getOrNull()
+                if (!aiDrafts.isNullOrEmpty()) {
+                    return@withContext Result.success(aiDrafts)
+                }
+                aiAttempt.exceptionOrNull()?.let { err ->
+                    if (err is CancellationException && err !is TimeoutCancellationException) throw err
+                    Log.w(TAG, "Cloud AI image scan unavailable, falling back to on-device OCR: ${err.message}")
+                }
             }
-            bitmap.recycle()
 
-            val jsonText = response.text ?: throw IllegalStateException("AI returned empty response for $fileName")
-            val drafts = parseAiBatchJson(jsonText, fileName, "IMAGE_AI", sellerState, defaultBillType)
-            if (drafts.isEmpty()) {
-                Result.failure(IllegalStateException("No invoice fields detected in $fileName"))
+            // On-device offline ML Kit OCR + GST Invoice parser
+            val ocrText = recognizeTextOnDevice(bitmap)
+            val offlineDrafts = OfflineInvoiceTextParser.parseUnstructuredText(
+                rawText = ocrText,
+                fileName = fileName,
+                sourceFormat = "IMAGE_OCR",
+                sellerState = sellerState,
+                defaultBillType = defaultBillType,
+            )
+            if (offlineDrafts.isEmpty()) {
+                Result.failure(IllegalStateException("Could not detect clear bill fields in $fileName. Try a sharper bill photo."))
             } else {
-                Result.success(drafts)
+                Result.success(offlineDrafts)
             }
-        } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "Image extraction timed out for $fileName", e)
-            Result.failure(Exception("Scanning $fileName timed out after 60s. Please retry."))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Image extraction failed for $fileName", e)
-            Result.failure(e)
+            Result.failure(Exception("Could not read $fileName: ${e.localizedMessage ?: "Unsupported image"}"))
+        } finally {
+            if (!bitmap.isRecycled) bitmap.recycle()
         }
     }
 
@@ -156,45 +187,86 @@ class AiBillExtractor {
         fileName: String,
         sellerState: String,
         defaultBillType: BillType,
+        onProgress: (String) -> Unit = {},
     ): Result<List<BulkBillDraft>> = withContext(Dispatchers.IO) {
         try {
-            val bitmaps = renderPdfPagesToBitmaps(context, uri, maxPages = 5)
-            if (bitmaps.isEmpty()) {
-                return@withContext Result.failure(IllegalArgumentException("Could not render PDF pages for $fileName"))
+            val totalPages = countPdfPages(context, uri)
+            if (totalPages <= 0) {
+                return@withContext Result.failure(IllegalArgumentException("Could not open PDF: $fileName"))
             }
 
-            val allDrafts = mutableListOf<BulkBillDraft>()
-            val prompt = buildExtractionPrompt(sellerState, defaultBillType)
-
-            try {
-                // Send up to 5 PDF pages in one multimodal call to handle multi-page or multi-bill PDFs
-                val response = withTimeout(60_000L) {
-                    model.generateContent(
-                        content {
-                            bitmaps.forEach { pageBmp -> image(pageBmp) }
-                            text(prompt)
-                        },
-                    )
+            // Use Firebase AI Logic for short PDFs (<= 5 pages) when Firebase is configured
+            if (isFirebaseInitialized() && totalPages <= 5) {
+                val bitmaps = renderPdfPagesToBitmaps(context, uri, maxPages = 5)
+                val aiAttempt = try {
+                    runCatching {
+                        val prompt = buildExtractionPrompt(sellerState, defaultBillType)
+                        val response = withTimeout(60_000L) {
+                            model.generateContent(
+                                content {
+                                    bitmaps.forEach { pageBmp -> image(pageBmp) }
+                                    text(prompt)
+                                },
+                            )
+                        }
+                        val jsonText = response.text ?: throw IllegalStateException("AI returned empty response for $fileName")
+                        parseAiBatchJson(jsonText, fileName, "PDF_AI", sellerState, defaultBillType)
+                    }
+                } finally {
+                    bitmaps.forEach { if (!it.isRecycled) it.recycle() }
                 }
-                val jsonText = response.text ?: throw IllegalStateException("AI returned empty response for $fileName")
-                allDrafts.addAll(parseAiBatchJson(jsonText, fileName, "PDF_AI", sellerState, defaultBillType))
-            } finally {
-                bitmaps.forEach { it.recycle() }
+
+                val aiDrafts = aiAttempt.getOrNull()
+                if (!aiDrafts.isNullOrEmpty()) {
+                    return@withContext Result.success(aiDrafts)
+                }
+                aiAttempt.exceptionOrNull()?.let { err ->
+                    if (err is CancellationException && err !is TimeoutCancellationException) throw err
+                    Log.w(TAG, "Cloud AI PDF scan unavailable, falling back to on-device OCR: ${err.message}")
+                }
+            }
+
+            // 100% On-device page-by-page ML Kit OCR (supports large multi-bill PDFs like 34-bill exports!)
+            val maxPagesToScan = totalPages.coerceAtMost(60)
+            val allDrafts = mutableListOf<BulkBillDraft>()
+            val pfd = context.contentResolver.openFileDescriptor(uri, "r")
+                ?: return@withContext Result.failure(IllegalArgumentException("Could not read PDF file: $fileName"))
+
+            pfd.use { descriptor ->
+                PdfRenderer(descriptor).use { renderer ->
+                    for (pageIdx in 0 until maxPagesToScan) {
+                        onProgress("Reading page ${pageIdx + 1}/$maxPagesToScan of $fileName...")
+                        val pageBitmap = renderSinglePdfPage(renderer, pageIdx)
+                        val ocrText = try {
+                            recognizeTextOnDevice(pageBitmap)
+                        } finally {
+                            if (!pageBitmap.isRecycled) pageBitmap.recycle()
+                        }
+                        if (ocrText.isNotBlank()) {
+                            val pageDrafts = OfflineInvoiceTextParser.parseUnstructuredText(
+                                rawText = ocrText,
+                                fileName = fileName,
+                                sourceFormat = "PDF_OCR",
+                                sellerState = sellerState,
+                                defaultBillType = defaultBillType,
+                                pageIndex = pageIdx + 1,
+                            )
+                            allDrafts.addAll(pageDrafts)
+                        }
+                    }
+                }
             }
 
             if (allDrafts.isEmpty()) {
-                Result.failure(IllegalStateException("No invoices detected in PDF $fileName"))
+                Result.failure(IllegalStateException("No readable invoice fields detected in $fileName"))
             } else {
                 Result.success(allDrafts)
             }
-        } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "PDF extraction timed out for $fileName", e)
-            Result.failure(Exception("PDF scan for $fileName timed out after 60s. Try fewer pages."))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "PDF extraction failed for $fileName", e)
-            Result.failure(e)
+            Result.failure(Exception("Could not scan PDF $fileName: ${e.localizedMessage ?: "Unknown error"}"))
         }
     }
 
@@ -205,29 +277,126 @@ class AiBillExtractor {
         defaultBillType: BillType,
     ): Result<List<BulkBillDraft>> = withContext(Dispatchers.IO) {
         try {
-            val trimmed = rawText.trim().take(24_000)
+            val trimmed = rawText.trim()
             if (trimmed.isEmpty()) {
                 return@withContext Result.failure(IllegalArgumentException("No bill text provided."))
             }
-            val prompt = buildExtractionPrompt(sellerState, defaultBillType) + "\n\nRAW BILL DATA:\n$trimmed"
-            val response = withTimeout(60_000L) {
-                model.generateContent(prompt)
+
+            // Try Tally XML offline parser first (handles large tallybackup.txt files completely without 24k truncation!)
+            if (OfflineInvoiceTextParser.looksLikeTallyXml(trimmed)) {
+                val tallyDrafts = OfflineInvoiceTextParser.parseTallyXml(trimmed, fileName, sellerState, defaultBillType)
+                if (tallyDrafts.isNotEmpty()) {
+                    return@withContext Result.success(tallyDrafts)
+                }
             }
-            val jsonText = response.text ?: throw IllegalStateException("AI returned empty response.")
-            val drafts = parseAiBatchJson(jsonText, fileName, "TEXT_AI", sellerState, defaultBillType)
-            if (drafts.isEmpty()) {
-                Result.failure(IllegalStateException("Could not find any invoices in the supplied text."))
+
+            if (isFirebaseInitialized()) {
+                val aiAttempt = runCatching {
+                    val prompt = buildExtractionPrompt(sellerState, defaultBillType) + "\n\nRAW BILL DATA:\n${trimmed.take(24_000)}"
+                    val response = withTimeout(60_000L) {
+                        model.generateContent(prompt)
+                    }
+                    val jsonText = response.text ?: throw IllegalStateException("AI returned empty response.")
+                    parseAiBatchJson(jsonText, fileName, "TEXT_AI", sellerState, defaultBillType)
+                }
+                val aiDrafts = aiAttempt.getOrNull()
+                if (!aiDrafts.isNullOrEmpty()) {
+                    return@withContext Result.success(aiDrafts)
+                }
+                aiAttempt.exceptionOrNull()?.let { err ->
+                    if (err is CancellationException && err !is TimeoutCancellationException) throw err
+                    Log.w(TAG, "Cloud AI text parse unavailable, falling back to offline parser: ${err.message}")
+                }
+            }
+
+            // 100% On-device offline multi-bill text parser
+            val offlineDrafts = OfflineInvoiceTextParser.parseUnstructuredText(
+                rawText = trimmed,
+                fileName = fileName,
+                sourceFormat = "TEXT_OFFLINE",
+                sellerState = sellerState,
+                defaultBillType = defaultBillType,
+            )
+            if (offlineDrafts.isEmpty()) {
+                Result.failure(
+                    IllegalStateException(
+                        "Could not recognize bill format in $fileName. Try CSV, Tally XML, JSON, PDF, or bill photos.",
+                    ),
+                )
             } else {
-                Result.success(drafts)
+                Result.success(offlineDrafts)
             }
-        } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "Text AI extraction timed out", e)
-            Result.failure(Exception("AI bill parsing timed out after 60s. Please retry."))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Text AI extraction failed", e)
-            Result.failure(e)
+            Log.e(TAG, "Text extraction failed for $fileName", e)
+            Result.failure(Exception("Could not parse $fileName: ${e.localizedMessage ?: "Unsupported format"}"))
+        }
+    }
+
+    private suspend fun recognizeTextOnDevice(bitmap: Bitmap): String {
+        val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+        return try {
+            val result: Text = recognizer.process(InputImage.fromBitmap(bitmap, 0)).await()
+            reconstructVisualRows(result)
+        } finally {
+            recognizer.close()
+        }
+    }
+
+    /**
+     * Reconstructs OCR output in visual reading rows (top-to-bottom, left-to-right within each row),
+     * preserving GST invoice table columns much better than raw block order.
+     */
+    private fun reconstructVisualRows(visionText: Text): String {
+        val allLines = visionText.textBlocks.flatMap { it.lines }
+        if (allLines.isEmpty()) return visionText.text
+
+        val sorted = allLines.sortedWith(
+            compareBy<Text.Line> { it.boundingBox?.top ?: Int.MAX_VALUE }
+                .thenBy { it.boundingBox?.left ?: Int.MAX_VALUE },
+        )
+
+        val rows = mutableListOf<MutableList<Text.Line>>()
+        for (line in sorted) {
+            val top = line.boundingBox?.top ?: 0
+            val height = line.boundingBox?.height()?.coerceAtLeast(12) ?: 18
+            val tolerance = (height * 0.6f).toInt().coerceIn(10, 28)
+
+            val matchingRow = rows.lastOrNull { row ->
+                val refTop = row.first().boundingBox?.top ?: 0
+                kotlin.math.abs(top - refTop) <= tolerance
+            }
+            if (matchingRow != null) {
+                matchingRow.add(line)
+            } else {
+                rows.add(mutableListOf(line))
+            }
+        }
+
+        return rows.joinToString("\n") { row ->
+            row.sortedBy { it.boundingBox?.left ?: 0 }
+                .joinToString("  ") { it.text.trim() }
+        }
+    }
+
+    private fun countPdfPages(context: Context, uri: Uri): Int {
+        val pfd = context.contentResolver.openFileDescriptor(uri, "r") ?: return 0
+        return pfd.use { descriptor ->
+            PdfRenderer(descriptor).use { renderer -> renderer.pageCount }
+        }
+    }
+
+    private fun renderSinglePdfPage(renderer: PdfRenderer, pageIndex: Int): Bitmap {
+        return renderer.openPage(pageIndex).use { page ->
+            val scale = 2
+            val width = (page.width * scale).coerceIn(600, 1600)
+            val height = (page.height * scale).coerceIn(800, 2200)
+            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bitmap)
+            canvas.drawColor(Color.WHITE)
+            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+            bitmap
         }
     }
 

@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -52,6 +53,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.model.BillType
 import com.example.model.BulkBillDraft
@@ -103,7 +105,7 @@ fun BulkUploadScreen(
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("Bulk Upload Old Bills", style = MaterialTheme.typography.headlineSmall)
                 Text(
-                    text = "Upload old bills in ANY format — multiple photos, PDFs, CSV, Excel-CSV, JSON, or pasted text. AI reads every field & updates stock automatically.",
+                    text = "Upload old bills in ANY format — multiple photos, multi-page PDFs (up to 60 pages), Tally XML/TXT, CSV, Excel, JSON, or pasted text. Works both offline (on-device OCR) and online.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -160,12 +162,22 @@ fun BulkUploadScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Text("1. Choose Default Bill Type", style = MaterialTheme.typography.titleSmall)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         BillType.entries.forEach { t ->
                             FilterChip(
                                 selected = bulkState.defaultBillType == t,
                                 onClick = { onSetDefaultBillType(t) },
-                                label = { Text(if (t == BillType.SALE) "Sale Bills (Stock Out)" else "Purchase Bills (Stock In)") },
+                                modifier = Modifier.weight(1f),
+                                label = {
+                                    Text(
+                                        text = if (t == BillType.SALE) "Sale (Stock Out)" else "Purchase (In)",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
                             )
                         }
                     }
@@ -185,11 +197,16 @@ fun BulkUploadScreen(
                             },
                             enabled = !bulkState.processing,
                             shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.weight(1f).height(52.dp).testTag("bulk_pick_photos_button"),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp),
+                            modifier = Modifier.weight(1f).heightIn(min = 52.dp).testTag("bulk_pick_photos_button"),
                         ) {
                             Icon(Icons.Filled.PhotoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Bill Photos (AI)")
+                            Text(
+                                text = "Bill Photos",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
 
                         OutlinedButton(
@@ -198,11 +215,16 @@ fun BulkUploadScreen(
                             },
                             enabled = !bulkState.processing,
                             shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.weight(1f).height(52.dp).testTag("bulk_pick_files_button"),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp),
+                            modifier = Modifier.weight(1f).heightIn(min = 52.dp).testTag("bulk_pick_files_button"),
                         ) {
                             Icon(Icons.Filled.Description, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("PDF / CSV / JSON")
+                            Text(
+                                text = "PDF / CSV / TXT",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
 

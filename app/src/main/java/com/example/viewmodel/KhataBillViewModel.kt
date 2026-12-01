@@ -465,7 +465,16 @@ class KhataBillViewModel(
                             .onFailure { errors.add("$fileName: ${it.localizedMessage ?: "Image parse failed"}") }
                     }
                     mime == "application/pdf" || lowerName.endsWith(".pdf") -> {
-                        aiBillExtractor.extractFromPdfUri(context, uri, fileName, sellerState, defaultType)
+                        aiBillExtractor.extractFromPdfUri(
+                            context = context,
+                            uri = uri,
+                            fileName = fileName,
+                            sellerState = sellerState,
+                            defaultBillType = defaultType,
+                            onProgress = { msg ->
+                                _bulkState.update { it.copy(progressMessage = msg) }
+                            },
+                        )
                             .onSuccess { added.addAll(it) }
                             .onFailure { errors.add("$fileName: ${it.localizedMessage ?: "PDF scan failed"}") }
                     }

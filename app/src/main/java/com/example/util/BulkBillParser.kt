@@ -42,18 +42,31 @@ object BulkBillParser {
         val trimmed = rawText.trim()
         if (trimmed.isEmpty()) return emptyList()
 
-        // 1. JSON format (single invoice object or array of invoices)
+        // 1. Tally XML format (even if saved as .txt like tallybackup.txt)
+        if (OfflineInvoiceTextParser.looksLikeTallyXml(trimmed)) {
+            val fromTally = runCatching {
+                OfflineInvoiceTextParser.parseTallyXml(trimmed, fileName, sellerState, defaultBillType)
+            }.getOrNull()
+            if (!fromTally.isNullOrEmpty()) return fromTally
+        }
+
+        // 2. JSON format (single invoice object or array of invoices)
         if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
             val fromJson = runCatching { parseJson(trimmed, fileName, sellerState, defaultBillType) }.getOrNull()
             if (!fromJson.isNullOrEmpty()) return fromJson
         }
 
-        // 2. Delimited tabular format (CSV / TSV / semicolon-separated / pipe-separated)
+        // 3. Delimited tabular format (CSV / TSV / semicolon-separated / pipe-separated)
+        // Scan first 10 lines to handle exports that have a company title or date banner above headers
         val lines = trimmed.lines().map { it.trim() }.filter { it.isNotEmpty() }
         if (lines.size >= 2) {
-            val delimiter = detectDelimiter(lines.first())
-            val fromDelimited = parseDelimited(lines, delimiter, fileName, sellerState, defaultBillType)
-            if (fromDelimited.isNotEmpty()) return fromDelimited
+            val maxHeaderIdx = minOf(9, lines.size - 2)
+            for (headerIdx in 0..maxHeaderIdx) {
+                val slice = lines.subList(headerIdx, lines.size)
+                val delimiter = detectDelimiter(slice.first())
+                val fromDelimited = parseDelimited(slice, delimiter, fileName, sellerState, defaultBillType)
+                if (fromDelimited.isNotEmpty()) return fromDelimited
+            }
         }
 
         return emptyList()
@@ -234,6 +247,13 @@ object BulkBillParser {
                 when {
                     obj.has("invoices") -> obj.getJSONArray("invoices")
                     obj.has("bills") -> obj.getJSONArray("bills")
+                    obj.has("vouchers") -> obj.getJSONArray("vouchers")
+                    obj.has("sales") -> obj.getJSONArray("sales")
+                    obj.has("purchases") -> obj.getJSONArray("purchases")
+                    obj.has("records") -> obj.getJSONArray("records")
+                    obj.has("billList") -> obj.getJSONArray("billList")
+                    obj.has("transactions") -> obj.getJSONArray("transactions")
+                    obj.has("data") && obj.optJSONArray("data") != null -> obj.getJSONArray("data")
                     else -> JSONArray().put(obj)
                 }
             }
